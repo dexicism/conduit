@@ -250,6 +250,27 @@ export function asTyped(v: string | null): string | null {
   return v;
 }
 
+/** The next ID after the highest one in a column: BA-0007 after BA-0006 (at least 4 digits). */
+export function nextId(rows: string[][], col: number, prefix: string): string {
+  const re = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\d+)$`, "i");
+  let max = 0;
+  let width = 4;
+  for (const r of rows) {
+    const m = re.exec((r[col] ?? "").trim());
+    if (m) {
+      max = Math.max(max, Number(m[1]));
+      width = Math.max(width, m[1]!.length);
+    }
+  }
+  return `${prefix}${String(max + 1).padStart(width, "0")}`;
+}
+
+function idOptions(p: Json, header: string[]): { idCol: number; idPrefix: string } | undefined {
+  const name = toText(p.idColumn).trim();
+  if (!name) return undefined;
+  return { idCol: columnIndex(header, name), idPrefix: toText(p.idPrefix) };
+}
+
 /** One add at a time per tab (in this process), so two messages at once can't pick the same row. */
 const addLocks = new Map<string, Promise<unknown>>();
 
@@ -260,10 +281,19 @@ const addLocks = new Map<string, Promise<unknown>>();
  * instead keeps them, because only the cells we fill are written (null cells
  * are skipped). Falls back to append when the sheet has no room left.
  */
-async function addRow(services: EngineServices, token: string | undefined, id: string, sheet: unknown, row: Array<string | null>): Promise<{ row: number | null; updatedRange: string }> {
+async function addRow(
+  services: EngineServices,
+  token: string | undefined,
+  id: string,
+  sheet: unknown,
+  row: Array<string | null>,
+  ids?: { idCol: number; idPrefix: string },
+): Promise<{ row: number | null; updatedRange: string }> {
   const key = `${id}|${toText(sheet)}`;
   const run = async () => {
     const { rows } = await readTableUncached(services, token, id, sheet, 20_000);
+    // The new row's ID, worked out inside the lock so two adds can't get the same one.
+    if (ids && !(row[ids.idCol] ?? "").trim()) row[ids.idCol] = nextId(rows, ids.idCol, ids.idPrefix);
     const cols = row.map((v, c) => (v === null ? -1 : c)).filter((c) => c >= 0);
     let last = -1;
     rows.forEach((r, i) => {
@@ -316,7 +346,9 @@ const sheetsAppend: AppAction = async (p, services) => {
     row[col] = toText(c.value);
     values[header[col]!] = row[col];
   }
-  const { row: rowNum, updatedRange } = await addRow(services, accessToken, id, p.sheet, row);
+  const ids = idOptions(p, header);
+  const { row: rowNum, updatedRange } = await addRow(services, accessToken, id, p.sheet, row, ids);
+  if (ids) values[header[ids.idCol]!] = row[ids.idCol]!;
   await logActivity(services, accessToken, id, p, {
     row: rowNum,
     name: nameOf(header, row),
@@ -428,6 +460,7 @@ const sheetsFind: AppAction = async (p, services) => {
   const tabs = toText(p.sheet).split(",").map((t) => t.trim()).filter(Boolean);
   const many = tabs.length > 1;
   const found: Json[] = [];
+  let total = 0; // every match, also the ones past the limit, so counts are right
   for (const tab of many ? tabs : [p.sheet]) {
     const { header, rows } = await readTable(services, accessToken, id, tab);
     let col = -1;
@@ -438,7 +471,7 @@ const sheetsFind: AppAction = async (p, services) => {
         columnIndex(header, column); // throws the helpful "no column named" error
       }
     }
-    for (let i = 0; i < rows.length && found.length < limit; i++) {
+    for (let i = 0; i < rows.length; i++) {
       const cells = rows[i]!;
       const hit = anyColumn
         ? how === "phone"
@@ -447,9 +480,13 @@ const sheetsFind: AppAction = async (p, services) => {
             ? rowHasWords(cells, wanted)
             : cells.some((c) => cellMatches(c, wanted, how))
         : cellMatches(cells[col] ?? "", wanted, how);
-      if (hit) found.push({ found: true, ...(many ? { tab: String(tab) } : {}), ...rowObject(header, cells, i + 2) });
+      if (!hit) continue;
+      total++;
+      if (found.length < limit) found.push({ found: true, ...(many ? { tab: String(tab) } : {}), ...rowObject(header, cells, i + 2) });
     }
   }
+  // More matches than shown: say so on the first one (an AI counting the list would be wrong otherwise).
+  if (total > found.length && found[0]) found[0] = { ...found[0], totalMatches: total, note: `Only the first ${found.length} of ${total} matching rows are listed` };
   if (p.ifNothing === "widen" && how !== "phone" && found.length < 5) {
     // Few or no hits: also try every column, then spellings that are close (Rajesh / Rajes, Mohit / Mohith).
     // Close spellings are added even when something matched, because a word can match the wrong row
@@ -536,7 +573,7 @@ const sheetsUpdate: AppAction = async (p, services) => {
         const row: Array<string | null> = header.map(() => null);
         row[col] = wanted;
         for (const c of changes) row[c.col] = c.value;
-        const { row: addedRow } = await addRow(services, accessToken, id, p.sheet, row);
+        const { row: addedRow } = await addRow(services, accessToken, id, p.sheet, row, idOptions(p, header));
         const added = addedRow ?? NaN;
         await logActivity(services, accessToken, id, p, { row: Number.isFinite(added) ? added : null, name: nameOf(header, row), change: `Added: ${changes.map((c) => `${header[c.col]}=${c.value}`).join("; ")}` });
         return { action: "added", ...rowObject(header, row.map((v) => v ?? ""), Number.isFinite(added) ? added : rows.length + 2) };
@@ -547,6 +584,10 @@ const sheetsUpdate: AppAction = async (p, services) => {
   }
 
   const before = rows[rowNumber - 2] ?? header.map(() => "");
+  const ids = idOptions(p, header);
+  if (ids && !(before[ids.idCol] ?? "").trim() && before.some((v) => v.trim()) && !changes.some((c) => c.col === ids.idCol)) {
+    changes.push({ col: ids.idCol, value: nextId(rows, ids.idCol, ids.idPrefix) });
+  }
   if (!changes.length) return { action: "unchanged", changed: {}, ...rowObject(header, before, rowNumber) };
   const res = await callJson(services, {
     method: "POST",

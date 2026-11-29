@@ -214,6 +214,19 @@ const sheetFields = (): ParamField[] => [
 
 
 /** "Log changes to an activity tab", shared by add row and update row. */
+/** Gives each new row the next ID (BA-0001, BA-0002 ...): an ID that never changes, unlike row numbers. */
+const idFields = (): ParamField[] => [
+  {
+    kind: "string",
+    name: "idColumn",
+    label: "ID column",
+    expression: false,
+    placeholder: "Lead ID (optional)",
+    description: "New rows (and rows found without one) get the next ID in this column, e.g. BA-0135. Leave empty for none.",
+  },
+  { kind: "string", name: "idPrefix", label: "IDs start with", expression: false, placeholder: "BA-" },
+];
+
 const activityFields = (): ParamField[] => [
   {
     kind: "string",
@@ -346,6 +359,7 @@ export const sheetsAppend: NodeDefinition = {
       valuePlaceholder: "Value",
       description: "Names must match the sheet's first row. Columns you leave out stay empty.",
     },
+    ...idFields(),
     ...activityFields(),
   ],
   outputSample: { updatedRange: "Sheet1!A5:C5", row: 5, values: { Name: "Ana", Email: "ana@example.com" } },
@@ -635,6 +649,7 @@ export const sheetsUpdate: NodeDefinition = {
         { value: "fail", label: "Stop with an error (safer)" },
       ],
     },
+    ...idFields(),
     ...activityFields(),
   ],
   outputSample: { action: "updated", changed: { Status: { from: "Quoted", to: "Called" } }, row: 7, Name: "Mehta Traders", Phone: "9812345678", Status: "Called" },

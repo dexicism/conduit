@@ -198,6 +198,31 @@ describe("follow-ups", () => {
     expect(sheets.tabs.Enquiries).toHaveLength(4);
   });
 
+  it("gives new rows the next ID, and rows found without one an ID too", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [["Lead ID", "Owner Name", "Phone No.", "Status"], ["BA-0007", "Mohan", "9800000101", "New"], ["BA-0012", "Kiran", "9800000102", "New"], ["", "Ravi", "9800000103", "New"]];
+    const [added] = await step("app.sheets.append", { sheet: "Enquiries", idColumn: "Lead ID", idPrefix: "BA-", columns: [{ key: "Owner Name", value: "Vikas" }, { key: "Phone No.", value: "9800000104" }] });
+    expect(added!.values).toMatchObject({ "Lead ID": "BA-0013", "Owner Name": "Vikas" });
+    expect(sheets.tabs.Enquiries![4]![0]).toBe("BA-0013");
+    // Ravi was typed in by hand without an ID: the next change gives him one.
+    await step("app.sheets.update", { sheet: "Enquiries", findBy: "value", column: "Phone No.", value: "9800000103", match: "phone", idColumn: "Lead ID", idPrefix: "BA-", columns: [{ key: "Status", value: "Contacted" }] });
+    expect(sheets.tabs.Enquiries![3]!.slice(0, 4)).toEqual(["BA-0014", "Ravi", "9800000103", "Contacted"]);
+    // Adding through "update, or add if missing" gets an ID as well.
+    const [viaUpdate] = await step("app.sheets.update", { sheet: "Enquiries", findBy: "value", column: "Phone No.", value: "9800000105", match: "phone", ifMissing: "add", idColumn: "Lead ID", idPrefix: "BA-", columns: [{ key: "Owner Name", value: "Anil" }] });
+    expect(viaUpdate).toMatchObject({ action: "added", "Lead ID": "BA-0015", "Owner Name": "Anil" });
+  });
+
+  it("says how many rows match when there are more than it lists", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [["Owner Name", "Phone No.", "Status"], ...Array.from({ length: 7 }, (_, i) => [`Lead ${i}`, `98000001${i}0`, i < 5 ? "New" : "Won"])];
+    const out = await step("app.sheets.find", { sheet: "Enquiries", column: "Status", value: "New", match: "equals", limit: 2 });
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ totalMatches: 5, note: "Only the first 2 of 5 matching rows are listed" });
+    const all = await step("app.sheets.find", { sheet: "Enquiries", column: "Status", value: "Won", match: "equals", limit: 5 });
+    expect(all).toHaveLength(2);
+    expect(all[0]!.totalMatches).toBeUndefined();
+  });
+
   it("reads a tab once per AI turn, and again after a change", async () => {
     const { sheets, services } = setup();
     const find = (id: string) => ({
