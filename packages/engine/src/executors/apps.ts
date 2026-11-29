@@ -441,6 +441,50 @@ const sheetsUpdateMany: AppAction = async (p, services) => {
   };
 };
 
+/**
+ * Removes a row, or strikes it through (or back), found by its number. With a check value
+ * (e.g. the person's phone), the row must still hold it: rows move when others are added or removed.
+ */
+const sheetsRowAction: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const id = spreadsheetIdOf(p.spreadsheetId);
+  const what = toText(p.action) || "strike";
+  if (!["delete", "strike", "unstrike"].includes(what)) throw new StepError(`Unknown row action "${what}"`);
+  const rowNumber = Math.floor(toNumber(p.rowNumber, "Row number"));
+  if (rowNumber < 2) throw new StepError("Row 1 is the header row. Use 2 or higher.");
+  const { header, rows } = await readTableUncached(services, accessToken, id, p.sheet, Math.max(rowNumber, 2));
+  const cells = rows[rowNumber - 2];
+  if (!cells || !cells.some((c) => c.trim())) throw new StepError(`Row ${rowNumber} is empty`);
+  const checkValue = toText(p.checkValue).trim();
+  if (checkValue) {
+    const col = toText(p.checkColumn).trim() ? columnIndex(header, toText(p.checkColumn)) : -1;
+    const how = toText(p.match) || "phone";
+    const hit = col >= 0 ? cellMatches(cells[col] ?? "", checkValue, how) : cells.some((c) => cellMatches(c, checkValue, how));
+    if (!hit) throw new StepError(`Row ${rowNumber} doesn't have "${checkValue}" any more (rows may have moved). Search again for the right row.`);
+  }
+  const meta = await callJson(services, { method: "GET", url: `https://sheets.googleapis.com/v4/spreadsheets/${id}?fields=sheets.properties(sheetId,title)`, headers: { authorization: `Bearer ${accessToken}` } });
+  if (meta.status >= 400) throw googleError(meta, "Google Sheets");
+  const tab = toText(p.sheet).trim() || "Sheet1";
+  const sheetId = ((meta.body as { sheets?: Array<{ properties: { sheetId: number; title: string } }> }).sheets ?? []).find((s) => s.properties.title === tab)?.properties.sheetId;
+  if (sheetId === undefined) throw new StepError(`No tab named "${tab}"`);
+  const range = { sheetId, startRowIndex: rowNumber - 1, endRowIndex: rowNumber };
+  const request =
+    what === "delete"
+      ? { deleteDimension: { range: { sheetId, dimension: "ROWS", startIndex: rowNumber - 1, endIndex: rowNumber } } }
+      : {
+          repeatCell: {
+            range: { ...range, startColumnIndex: 0, endColumnIndex: Math.max(1, header.length) },
+            cell: { userEnteredFormat: { textFormat: { strikethrough: what === "strike" } } },
+            fields: "userEnteredFormat.textFormat.strikethrough",
+          },
+        };
+  const res = await callJson(services, { method: "POST", url: `https://sheets.googleapis.com/v4/spreadsheets/${id}:batchUpdate`, headers: { authorization: `Bearer ${accessToken}` }, body: { requests: [request] } });
+  if (res.status >= 400) throw googleError(res, "Google Sheets");
+  const name = nameOf(header, cells);
+  await logActivity(services, accessToken, id, p, { row: rowNumber, name, change: what === "delete" ? `Removed the row: ${cells.filter((c) => c.trim()).join(" | ").slice(0, 300)}` : what === "strike" ? "Struck through" : "Strike-through removed" });
+  return { action: what, row: rowNumber, name, ...rowObject(header, cells, rowNumber) };
+};
+
 const sheetsRead: AppAction = async (p, services) => {
   const { accessToken } = await account(p, "google", services);
   const id = spreadsheetIdOf(p.spreadsheetId);
@@ -1446,6 +1490,7 @@ export const APP_ACTIONS: Record<string, AppAction> = {
   "app.gmail.search": gmailSearch,
   "app.sheets.update": sheetsUpdate,
   "app.sheets.updateMany": sheetsUpdateMany,
+  "app.sheets.rowAction": sheetsRowAction,
   "app.postgres.query": postgresQuery,
   "app.smtp.send": smtpSend,
   "app.maps.place": mapsPlace,

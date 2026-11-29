@@ -818,6 +818,51 @@ export const driveRead: NodeDefinition = {
   outputSample: { id: "1AbCdEfGhIjKlMnOp", name: "notes.txt", mimeType: "text/plain", content: "Hello" },
 };
 
+export const sheetsRowAction: NodeDefinition = {
+  ...action,
+  type: "app.sheets.rowAction",
+  name: "Google Sheets: remove or strike out a row",
+  description:
+    "Removes a row, or strikes it through (or takes the strike-through off), found by its row number. With a check value such as the person's phone, it first makes sure the row still holds it, so a moved row is never touched by mistake.",
+  icon: "Sheet",
+  app: "google",
+  keywords: ["sheet", "delete", "remove", "row", "strike", "strikethrough", "cross out", "lost"],
+  asTool: {
+    name: "row_action",
+    description: "Remove a row, or strike it through, by row number; give the person's phone as a check so the right row is used.",
+  },
+  fields: [
+    ...sheetFields(),
+    {
+      kind: "select",
+      name: "action",
+      label: "Do",
+      default: "strike",
+      options: [
+        { value: "strike", label: "Strike the row through" },
+        { value: "unstrike", label: "Take the strike-through off" },
+        { value: "delete", label: "Remove the row" },
+      ],
+    },
+    { kind: "string", name: "rowNumber", label: "Row number", required: true, aiFill: true, placeholder: "${['$input']['row']}" },
+    { kind: "string", name: "checkColumn", label: "Check column", placeholder: "Mobile number (empty: any column)" },
+    { kind: "string", name: "checkValue", label: "Must still contain", aiFill: true, placeholder: "The phone number", description: "Optional but recommended: the row is only changed if it still holds this." },
+    {
+      kind: "select",
+      name: "match",
+      label: "Match",
+      default: "phone",
+      options: [
+        { value: "phone", label: "Phone number (any format)" },
+        { value: "contains", label: "Contains the text" },
+        { value: "equals", label: "Exactly" },
+      ],
+    },
+    ...activityFields(),
+  ],
+  outputSample: { action: "strike", row: 12, name: "Kiran" },
+};
+
 export const sheetsUpdateMany: NodeDefinition = {
   ...action,
   type: "app.sheets.updateMany",
@@ -909,6 +954,7 @@ export const mapsPlace: NodeDefinition = {
 export const APP_ACTION_DEFINITIONS: readonly NodeDefinition[] = [
   mapsPlace,
   sheetsUpdateMany,
+  sheetsRowAction,
   telegramSend,
   slackSend,
   whatsappSend,

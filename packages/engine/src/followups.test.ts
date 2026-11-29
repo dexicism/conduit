@@ -13,8 +13,23 @@ function fakeSheets(tabs: Record<string, string[][]>) {
     const col = Math.max(0, [...m[2]!].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1);
     return { tab: m[1]!, col, row: Number(m[3]) - 1 };
   };
+  const struck = new Set<string>();
   const http = vi.fn(async (r: HttpRequest) => {
     const body = r.body ? JSON.parse(r.body) : {};
+    // Tab list, and row removal / strike-through (spreadsheets.batchUpdate)
+    const names = Object.keys(tabs);
+    if (r.method === "GET" && /\/spreadsheets\/[^/?]+\?fields=/.test(r.url)) return { status: 200, headers: {}, body: { sheets: names.map((title, i) => ({ properties: { sheetId: i, title } })) } };
+    if (/\/spreadsheets\/[^/]+:batchUpdate$/.test(r.url)) {
+      for (const q of body.requests as Array<Record<string, any>>) {
+        if (q.deleteDimension) tabs[names[q.deleteDimension.range.sheetId]!]!.splice(q.deleteDimension.range.startIndex, 1);
+        if (q.repeatCell) {
+          const key = `${names[q.repeatCell.range.sheetId]}:${q.repeatCell.range.startRowIndex + 1}`;
+          if (q.repeatCell.cell.userEnteredFormat.textFormat.strikethrough) struck.add(key);
+          else struck.delete(key);
+        }
+      }
+      return { status: 200, headers: {}, body: {} };
+    }
     if (r.url.includes("/values:batchUpdate")) {
       for (const d of body.data as Array<{ range: string; values: string[][] }>) {
         const { tab, col, row } = parse(d.range);
@@ -43,7 +58,7 @@ function fakeSheets(tabs: Record<string, string[][]>) {
     }
     return { status: 200, headers: {}, body: { values: rows } };
   });
-  return { http, tabs };
+  return { http, tabs, struck };
 }
 
 function graph(nodes: Array<{ id: string; type: string; parameters?: Record<string, unknown>; to?: string[] }>): WorkflowGraph {
@@ -269,6 +284,23 @@ describe("follow-ups", () => {
     expect(out!.count).toBe(2);
     expect(out!.text).toContain("Quote Amount: 250000");
     expect(out!.text).not.toContain("Kiran");
+  });
+
+  it("strikes a row through or removes it, only if the row still has the person's number", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs["Scanning Data"] = [["Name", "Mobile number", "Remarks"], ["Mohan", "9800000101", ""], ["Kiran", "9800000102", ""], ["Vikas", "98000 00103", ""]];
+    await step("app.sheets.rowAction", { sheet: "Scanning Data", action: "strike", rowNumber: "3", checkColumn: "Mobile number", checkValue: "+91 98000 00102", activitySheet: "Activity", activityBy: "Ravi" });
+    expect([...sheets.struck]).toEqual(["Scanning Data:3"]);
+    // Row 2 isn't Vikas: nothing happens.
+    await expect(step("app.sheets.rowAction", { sheet: "Scanning Data", action: "delete", rowNumber: "2", checkValue: "9800000103" })).rejects.toThrow(/doesn't have "9800000103" any more/);
+    expect(sheets.tabs["Scanning Data"]).toHaveLength(4);
+    const [gone] = await step("app.sheets.rowAction", { sheet: "Scanning Data", action: "delete", rowNumber: "4", checkValue: "9800000103", activitySheet: "Activity", activityBy: "Ravi" });
+    expect(gone).toMatchObject({ action: "delete", row: 4, name: "Vikas" });
+    expect(sheets.tabs["Scanning Data"]!.map((r) => r[0])).toEqual(["Name", "Mohan", "Kiran"]);
+    expect(sheets.tabs.Activity!.slice(1).map((r) => [r[1], r[2], r[3], r[4], String(r[5]).slice(0, 18)])).toEqual([
+      ["Ravi", "Scanning Data", "3", "Kiran", "Struck through"],
+      ["Ravi", "Scanning Data", "4", "Vikas", "Removed the row: V"],
+    ]);
   });
 
   it("reads a tab once per AI turn, and again after a change", async () => {
