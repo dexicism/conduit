@@ -358,6 +358,89 @@ const sheetsAppend: AppAction = async (p, services) => {
   return { updatedRange, row: rowNum, values };
 };
 
+/**
+ * Changes many rows at once, each found by a key (a Lead ID, or a phone number):
+ *   BA-0016 | Assigned To = Kiran | Next Follow-up = 02-12-26
+ * One line per row; only the columns given change. One write for all of them.
+ */
+const sheetsUpdateMany: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const id = spreadsheetIdOf(p.spreadsheetId);
+  const { header, rows } = await readTable(services, accessToken, id, p.sheet);
+  const findCol = columnIndex(header, toText(p.findColumn) || "ID");
+  const how = toText(p.match) || "equals";
+  const lines = toText(p.changes)
+    .split(/\r?\n|;(?=\s*[^|=;]+\|)/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^[-|\s]+$/.test(l));
+  if (!lines.length) throw new StepError("No changes given. One line per row: BA-0016 | Assigned To = Kiran");
+  if (lines.length > 300) throw new StepError("At most 300 rows at once");
+  const data: Array<{ range: string; values: unknown[][] }> = [];
+  const log: ActivityEntry[] = [];
+  const done: Json[] = [];
+  const problems: string[] = [];
+  const seen = new Set<number>();
+  for (const line of lines) {
+    const [key, ...parts] = line.split("|").map((x) => x.trim());
+    const matches = rows.map((cells, i) => ({ cells, row: i + 2 })).filter((r) => key && cellMatches(r.cells[findCol] ?? "", key, how));
+    if (!matches.length) {
+      problems.push(`${key}: not found`);
+      continue;
+    }
+    if (matches.length > 1) {
+      problems.push(`${key}: ${matches.length} rows match (rows ${matches.map((m) => m.row).join(", ")})`);
+      continue;
+    }
+    const { cells, row } = matches[0]!;
+    if (seen.has(row)) {
+      problems.push(`${key}: given twice`);
+      continue;
+    }
+    seen.add(row);
+    const changes: Array<{ col: number; value: string }> = [];
+    for (const part of parts) {
+      const eq = part.indexOf("=");
+      if (eq < 1) {
+        problems.push(`${key}: "${part}" isn't Column = value`);
+        continue;
+      }
+      const name = part.slice(0, eq).trim();
+      const col = header.findIndex((h) => h.toLowerCase() === name.toLowerCase());
+      if (col < 0) {
+        problems.push(`${key}: no column named "${name}"`);
+        continue;
+      }
+      if (col === findCol) continue;
+      changes.push({ col, value: part.slice(eq + 1).trim() });
+    }
+    if (!changes.length) continue; // nothing usable on this line (already listed in problems)
+    const real = changes.filter((c) => (cells[c.col] ?? "") !== c.value);
+    if (!real.length) {
+      done.push({ key, row, action: "unchanged" });
+      continue;
+    }
+    for (const c of real) data.push({ range: sheetRange(p.sheet, `${columnLetter(c.col)}${row}`), values: [[asTyped(c.value)]] });
+    log.push({ row, name: nameOf(header, cells), change: real.map((c) => `${header[c.col]}: ${cells[c.col] || "(empty)"} -> ${c.value || "(empty)"}`).join("; ") });
+    done.push({ key, row, action: "updated", changed: Object.fromEntries(real.map((c) => [header[c.col]!, c.value])) });
+  }
+  if (data.length) {
+    const res = await callJson(services, {
+      method: "POST",
+      url: `https://sheets.googleapis.com/v4/spreadsheets/${id}/values:batchUpdate`,
+      headers: { authorization: `Bearer ${accessToken}` },
+      body: { valueInputOption: "USER_ENTERED", data },
+    });
+    if (res.status >= 400) throw googleError(res, "Google Sheets");
+    await logActivity(services, accessToken, id, p, log);
+  }
+  return {
+    updated: done.filter((d) => d.action === "updated").length,
+    unchanged: done.filter((d) => d.action === "unchanged").length,
+    problems,
+    rows: done,
+  };
+};
+
 const sheetsRead: AppAction = async (p, services) => {
   const { accessToken } = await account(p, "google", services);
   const id = spreadsheetIdOf(p.spreadsheetId);
@@ -765,6 +848,12 @@ const tasksDue: AppAction = async (p, services) => {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
   );
+  const only = new Set(
+    toText(p.onlyStatuses)
+      .split(/[,\n]/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
   const teamTab = toText(p.phonesFrom).trim();
   const phones = teamTab ? await teamPhones(services, accessToken, id, teamTab) : null;
   let tz = toText(p.timezone).trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -813,6 +902,7 @@ const tasksDue: AppAction = async (p, services) => {
       };
     })
     .filter((t) => t.what && !closed.has(t.status.toLowerCase()))
+    .filter((t) => !only.size || only.has(t.status.toLowerCase()))
     .filter((t) => !who || norm(t.assignedTo ?? "") === who)
     .filter((t) => {
       if (which === "open") return true;
@@ -1116,19 +1206,23 @@ export function fromLocalIso(v: string): number | null {
 }
 
 /** Appends one row, filling columns by their header names; other columns stay untouched. */
-async function appendByHeader(services: EngineServices, token: string | undefined, id: string, sheet: unknown, values: Record<string, string>) {
+async function appendByHeader(services: EngineServices, token: string | undefined, id: string, sheet: unknown, values: Record<string, string> | Array<Record<string, string>>) {
   // RAW: written exactly as given, so times and phone numbers (+91…) aren't turned into dates or numbers.
   const header = await readHeader(services, token, id, sheet);
-  const row: Array<string | null> = header.map((h) => {
-    const k = Object.keys(values).find((x) => x.toLowerCase() === h.trim().toLowerCase());
-    return k === undefined ? null : values[k]!;
-  });
-  if (!row.some((v) => v !== null)) throw new StepError(`The "${String(sheet)}" tab needs the columns ${Object.keys(values).join(", ")}`);
+  const list = Array.isArray(values) ? values : [values];
+  if (!list.length) return;
+  const rows = list.map((v) =>
+    header.map((h) => {
+      const k = Object.keys(v).find((x) => x.toLowerCase() === h.trim().toLowerCase());
+      return k === undefined ? null : v[k]!;
+    }),
+  );
+  if (!rows[0]!.some((v) => v !== null)) throw new StepError(`The "${String(sheet)}" tab needs the columns ${Object.keys(list[0]!).join(", ")}`);
   const res = await callJson(services, {
     method: "POST",
     url: sheetsUrl(id, sheetRange(sheet, "A1"), ":append?valueInputOption=RAW&insertDataOption=INSERT_ROWS"),
     headers: { authorization: `Bearer ${token}` },
-    body: { values: [row] },
+    body: { values: rows },
   });
   if (res.status >= 400) throw googleError(res, "Google Sheets");
 }
@@ -1137,18 +1231,26 @@ async function appendByHeader(services: EngineServices, token: string | undefine
  * Writes one line to an activity tab (When, Who, Tab, Row, Name, Change) after a
  * sheet change. Never fails the change itself: a missing tab is just skipped.
  */
-async function logActivity(services: EngineServices, token: string | undefined, id: string, p: Json, entry: { row: number | null; name: string; change: string }) {
+type ActivityEntry = { row: number | null; name: string; change: string };
+async function logActivity(services: EngineServices, token: string | undefined, id: string, p: Json, entry: ActivityEntry | ActivityEntry[]) {
   const tab = toText(p.activitySheet).trim();
-  if (!tab || !entry.change) return;
+  const list = (Array.isArray(entry) ? entry : [entry]).filter((e) => e.change);
+  if (!tab || !list.length) return;
   try {
-    await appendByHeader(services, token, id, tab, {
-      When: localStamp(services.now()),
-      Who: toText(p.activityBy).trim() || "Bot",
-      Tab: toText(p.sheet).trim(),
-      Row: entry.row ? String(entry.row) : "",
-      Name: entry.name,
-      Change: entry.change.slice(0, 1000),
-    });
+    await appendByHeader(
+      services,
+      token,
+      id,
+      tab,
+      list.map((e) => ({
+        When: localStamp(services.now()),
+        Who: toText(p.activityBy).trim() || "Bot",
+        Tab: toText(p.sheet).trim(),
+        Row: e.row ? String(e.row) : "",
+        Name: e.name,
+        Change: e.change.slice(0, 1000),
+      })),
+    );
   } catch {
     /* the log is a nice-to-have */
   }
@@ -1343,6 +1445,7 @@ export const APP_ACTIONS: Record<string, AppAction> = {
   "app.tasks.due": tasksDue,
   "app.gmail.search": gmailSearch,
   "app.sheets.update": sheetsUpdate,
+  "app.sheets.updateMany": sheetsUpdateMany,
   "app.postgres.query": postgresQuery,
   "app.smtp.send": smtpSend,
   "app.maps.place": mapsPlace,

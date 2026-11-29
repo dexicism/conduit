@@ -236,6 +236,41 @@ describe("follow-ups", () => {
     expect(out!.text).not.toContain("Kiran");
   });
 
+  it("changes many rows at once by Lead ID, logs each change, and says what it couldn't do", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Assigned To", "Next Follow-up"],
+      ["BA-0001", "Mohan", "", ""],
+      ["BA-0002", "Kiran", "Ravi", "01-12-26"],
+      ["BA-0003", "Vikas", "", ""],
+    ];
+    const [out] = await step("app.sheets.updateMany", {
+      sheet: "Enquiries",
+      findColumn: "Lead ID",
+      changes: "BA-0001 | Assigned To = Ravi | Next Follow-up = 02-12-26\nBA-0002 | Assigned To = Ravi\nBA-0003 | Asigned To = Anil\nBA-0099 | Assigned To = Anil",
+      activitySheet: "Activity",
+      activityBy: "Vikas",
+    });
+    expect(out).toMatchObject({ updated: 1, unchanged: 1, problems: ['BA-0003: no column named "Asigned To"', "BA-0099: not found"] });
+    expect(sheets.tabs.Enquiries![1]).toEqual(["BA-0001", "Mohan", "Ravi", "02-12-26"]);
+    expect(sheets.tabs.Enquiries![3]).toEqual(["BA-0003", "Vikas", "", ""]);
+    expect(sheets.tabs.Activity!.slice(1).map((r) => [r[1], r[3], r[4], r[5]])).toEqual([["Vikas", "2", "Mohan", "Assigned To: (empty) -> Ravi; Next Follow-up: (empty) -> 02-12-26"]]);
+  });
+
+  it("lists only some statuses when asked (open quotations)", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Assigned To", "Status", "Next Follow-up", "Quote Amount"],
+      ["BA-0001", "Mohan", "Ravi", "Quotation Sent", "", "250000"],
+      ["BA-0002", "Kiran", "Ravi", "Contacted", "", ""],
+      ["BA-0003", "Vikas", "Anil", "Negotiation", "20-11-26", "90000"],
+    ];
+    const [out] = await step("app.tasks.due", { sheet: "Enquiries", which: "open", output: "summary", timezone: "Asia/Kolkata", onlyStatuses: "Quotation Sent, Negotiation", extraColumns: "Quote Amount" });
+    expect(out!.count).toBe(2);
+    expect(out!.text).toContain("Quote Amount: 250000");
+    expect(out!.text).not.toContain("Kiran");
+  });
+
   it("reads a tab once per AI turn, and again after a change", async () => {
     const { sheets, services } = setup();
     const find = (id: string) => ({

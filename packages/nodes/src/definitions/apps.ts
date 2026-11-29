@@ -466,6 +466,14 @@ export const tasksDue: NodeDefinition = {
     },
     {
       kind: "string",
+      name: "onlyStatuses",
+      label: "Only these statuses",
+      expression: false,
+      placeholder: "Quotation Sent, Negotiation",
+      description: "Leave empty for every open status. Separate them with commas.",
+    },
+    {
+      kind: "string",
       name: "extraColumns",
       label: "Also show columns",
       expression: false,
@@ -810,6 +818,47 @@ export const driveRead: NodeDefinition = {
   outputSample: { id: "1AbCdEfGhIjKlMnOp", name: "notes.txt", mimeType: "text/plain", content: "Hello" },
 };
 
+export const sheetsUpdateMany: NodeDefinition = {
+  ...action,
+  type: "app.sheets.updateMany",
+  name: "Google Sheets: update many rows",
+  description:
+    "Changes many rows in one go, each found by a key such as a Lead ID or phone number. One line per row: 'BA-0016 | Assigned To = Kiran | Next Follow-up = 02-12-26'. Only the columns given change.",
+  icon: "Sheet",
+  app: "google",
+  keywords: ["sheet", "update", "bulk", "many", "assign", "batch", "rows"],
+  asTool: {
+    name: "update_many_rows",
+    description: "Change many rows at once. One line per row: key | Column = value | Column = value (e.g. BA-0016 | Assigned To = Kiran).",
+  },
+  fields: [
+    ...sheetFields(),
+    { kind: "string", name: "findColumn", label: "Find rows by column", required: true, default: "ID", placeholder: "Lead ID" },
+    {
+      kind: "select",
+      name: "match",
+      label: "Match",
+      default: "equals",
+      options: [
+        { value: "equals", label: "Exactly (IDs)" },
+        { value: "phone", label: "Phone number (any format)" },
+      ],
+    },
+    {
+      kind: "string",
+      name: "changes",
+      label: "Changes",
+      required: true,
+      multiline: true,
+      aiFill: true,
+      placeholder: "BA-0016 | Assigned To = Kiran | Next Follow-up = 02-12-26\nBA-0027 | Assigned To = Anil",
+      description: "One line per row: the key, then Column = value pairs separated by |.",
+    },
+    ...activityFields(),
+  ],
+  outputSample: { updated: 2, unchanged: 0, problems: [], rows: [{ key: "BA-0016", row: 2, action: "updated", changed: { "Assigned To": "Kiran" } }] },
+};
+
 export const mapsPlace: NodeDefinition = {
   ...action,
   type: "app.maps.place",
@@ -859,6 +908,7 @@ export const mapsPlace: NodeDefinition = {
 
 export const APP_ACTION_DEFINITIONS: readonly NodeDefinition[] = [
   mapsPlace,
+  sheetsUpdateMany,
   telegramSend,
   slackSend,
   whatsappSend,
