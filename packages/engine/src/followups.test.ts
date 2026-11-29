@@ -53,7 +53,7 @@ function fakeSheets(tabs: Record<string, string[][]>) {
       return { status: 200, headers: {}, body: { updatedRange: decodeURIComponent(m[1]!) } };
     }
     if (m[2]) {
-      rows.push((body.values[0] as Array<string | null>).map((v) => v ?? ""));
+      for (const v of body.values as Array<Array<string | null>>) rows.push(v.map((x) => x ?? ""));
       return { status: 200, headers: {}, body: { updates: { updatedRange: `${tab}!A${rows.length}:J${rows.length}` } } };
     }
     return { status: 200, headers: {}, body: { values: rows } };
@@ -301,6 +301,17 @@ describe("follow-ups", () => {
       ["Ravi", "Scanning Data", "3", "Kiran", "Struck through"],
       ["Ravi", "Scanning Data", "4", "Vikas", "Removed the row: V"],
     ]);
+  });
+
+  it("fills empty cells of a column (Status = New) only in rows with a name, and logs it", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [["Owner Name", "Phone No.", "Status"], ["Mohan", "9800000101", "Contacted"], ["Kiran", "9800000102", ""], ["", "", ""], ["Vikas", "9800000103"]];
+    const [out] = await step("app.sheets.fillEmpty", { sheet: "Enquiries", column: "Status", value: "New", whenColumn: "Owner Name", activitySheet: "Activity", activityBy: "Foxy" });
+    expect(out).toMatchObject({ filled: 2, rows: [3, 5], names: ["Kiran", "Vikas"] });
+    expect(sheets.tabs.Enquiries!.map((r) => r[2] ?? "")).toEqual(["Status", "Contacted", "New", "", "New"]);
+    expect(sheets.tabs.Activity!.slice(1).map((r) => r[5])).toEqual(["Status: (empty) -> New", "Status: (empty) -> New"]);
+    const [again] = await step("app.sheets.fillEmpty", { sheet: "Enquiries", column: "Status", value: "New", whenColumn: "Owner Name" });
+    expect(again).toMatchObject({ filled: 0 });
   });
 
   it("reads a tab once per AI turn, and again after a change", async () => {

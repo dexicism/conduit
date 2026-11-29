@@ -818,6 +818,24 @@ export const driveRead: NodeDefinition = {
   outputSample: { id: "1AbCdEfGhIjKlMnOp", name: "notes.txt", mimeType: "text/plain", content: "Hello" },
 };
 
+export const sheetsFillEmpty: NodeDefinition = {
+  ...action,
+  type: "app.sheets.fillEmpty",
+  name: "Google Sheets: fill empty cells",
+  description: "Fills the empty cells of one column with a value, e.g. Status = New for rows someone typed in without one. Only rows that have something in another column (like a name) are touched.",
+  icon: "Sheet",
+  app: "google",
+  keywords: ["sheet", "fill", "empty", "blank", "default", "status", "clean"],
+  fields: [
+    ...sheetFields(),
+    { kind: "string", name: "column", label: "Column to fill", required: true, placeholder: "Status" },
+    { kind: "string", name: "value", label: "Fill with", required: true, placeholder: "New" },
+    { kind: "string", name: "whenColumn", label: "Only rows that have a", placeholder: "Owner Name (empty: any filled cell)" },
+    ...activityFields(),
+  ],
+  outputSample: { filled: 2, rows: [14, 15], names: ["Kiran", "Vikas"] },
+};
+
 export const sheetsRowAction: NodeDefinition = {
   ...action,
   type: "app.sheets.rowAction",
@@ -955,6 +973,7 @@ export const APP_ACTION_DEFINITIONS: readonly NodeDefinition[] = [
   mapsPlace,
   sheetsUpdateMany,
   sheetsRowAction,
+  sheetsFillEmpty,
   telegramSend,
   slackSend,
   whatsappSend,

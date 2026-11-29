@@ -485,6 +485,31 @@ const sheetsRowAction: AppAction = async (p, services) => {
   return { action: what, row: rowNumber, name, ...rowObject(header, cells, rowNumber) };
 };
 
+/** Fills empty cells of one column with a value (e.g. Status = New), only in rows that have something in another column. */
+const sheetsFillEmpty: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const id = spreadsheetIdOf(p.spreadsheetId);
+  const value = toText(p.value);
+  if (!value.trim()) throw new StepError("Give the value to fill in");
+  const { header, rows } = await readTable(services, accessToken, id, p.sheet);
+  const col = columnIndex(header, toText(p.column));
+  const when = toText(p.whenColumn).trim() ? columnIndex(header, toText(p.whenColumn)) : -1;
+  const targets = rows
+    .map((cells, i) => ({ cells, row: i + 2 }))
+    .filter((r) => !(r.cells[col] ?? "").trim() && (when >= 0 ? (r.cells[when] ?? "").trim() : r.cells.some((c) => c.trim())));
+  if (targets.length) {
+    const res = await callJson(services, {
+      method: "POST",
+      url: `https://sheets.googleapis.com/v4/spreadsheets/${id}/values:batchUpdate`,
+      headers: { authorization: `Bearer ${accessToken}` },
+      body: { valueInputOption: "USER_ENTERED", data: targets.map((t) => ({ range: sheetRange(p.sheet, `${columnLetter(col)}${t.row}`), values: [[asTyped(value)]] })) },
+    });
+    if (res.status >= 400) throw googleError(res, "Google Sheets");
+    await logActivity(services, accessToken, id, p, targets.map((t) => ({ row: t.row, name: nameOf(header, t.cells), change: `${header[col]}: (empty) -> ${value}` })));
+  }
+  return { filled: targets.length, rows: targets.map((t) => t.row), names: targets.map((t) => nameOf(header, t.cells)) };
+};
+
 const sheetsRead: AppAction = async (p, services) => {
   const { accessToken } = await account(p, "google", services);
   const id = spreadsheetIdOf(p.spreadsheetId);
@@ -1491,6 +1516,7 @@ export const APP_ACTIONS: Record<string, AppAction> = {
   "app.sheets.update": sheetsUpdate,
   "app.sheets.updateMany": sheetsUpdateMany,
   "app.sheets.rowAction": sheetsRowAction,
+  "app.sheets.fillEmpty": sheetsFillEmpty,
   "app.postgres.query": postgresQuery,
   "app.smtp.send": smtpSend,
   "app.maps.place": mapsPlace,
