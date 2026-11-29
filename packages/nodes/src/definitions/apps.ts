@@ -227,6 +227,16 @@ const idFields = (): ParamField[] => [
   { kind: "string", name: "idPrefix", label: "IDs start with", expression: false, placeholder: "BA-" },
 ];
 
+/** Columns where new text is added after the old (Notes), instead of replacing it. */
+const appendField = (): ParamField => ({
+  kind: "string",
+  name: "appendColumns",
+  label: "Add to (don't replace) columns",
+  expression: false,
+  placeholder: "Notes, Remarks",
+  description: "For these columns the new text goes after what's already there, joined with ' | ', so old notes are never lost.",
+});
+
 const activityFields = (): ParamField[] => [
   {
     kind: "string",
@@ -669,6 +679,7 @@ export const sheetsUpdate: NodeDefinition = {
         { value: "fail", label: "Stop with an error (safer)" },
       ],
     },
+    appendField(),
     ...idFields(),
     ...activityFields(),
   ],
@@ -833,7 +844,8 @@ export const sheetsFillEmpty: NodeDefinition = {
   fields: [
     ...sheetFields(),
     { kind: "string", name: "column", label: "Column to fill", required: true, placeholder: "Status" },
-    { kind: "string", name: "value", label: "Fill with", required: true, placeholder: "New" },
+    { kind: "string", name: "value", label: "Fill with", placeholder: "New" },
+    { kind: "string", name: "idPrefix", label: "Or number them with IDs starting", expression: false, placeholder: "BA- (gives BA-0162, BA-0163 …)" },
     { kind: "string", name: "whenColumn", label: "Only rows that have a", placeholder: "Owner Name (empty: any filled cell)" },
     ...activityFields(),
   ],
@@ -921,6 +933,7 @@ export const sheetsUpdateMany: NodeDefinition = {
       placeholder: "BA-0016 | Assigned To = Kiran | Next Follow-up = 02-12-26\nBA-0027 | Assigned To = Anil",
       description: "One line per row: the key, then Column = value pairs separated by |.",
     },
+    appendField(),
     ...activityFields(),
   ],
   outputSample: { updated: 2, unchanged: 0, problems: [], rows: [{ key: "BA-0016", row: 2, action: "updated", changed: { "Assigned To": "Kiran" } }] },

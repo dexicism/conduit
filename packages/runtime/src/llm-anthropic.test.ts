@@ -42,6 +42,11 @@ describe("Claude", () => {
     expect(f.sent[0]!.model).toBe("claude-haiku-5-5");
     expect(f.sent[0]!.system).toEqual([{ type: "text", text: "You help the sales team.", cache_control: { type: "ephemeral" } }]);
     expect(f.sent[0]!.cache_control).toEqual({ type: "ephemeral" });
+    // The fixed part can stay cached for an hour; the conversation after it keeps the 5-minute cache.
+    const hour = fakeClient();
+    await createAnthropicLlm({ client: hour.client, systemCacheTtl: "1h" }).chat(ask());
+    expect(hour.sent[0]!.system[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(hour.sent[0]!.cache_control).toEqual({ type: "ephemeral" });
     expect(f.sent[0]!.output_config).toEqual({ effort: "low" });
     // Cached input still counts as input.
     expect(r.usage).toEqual({ inputTokens: 910, outputTokens: 5, cacheReadTokens: 900, cacheWriteTokens: 0 });

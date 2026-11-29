@@ -50,8 +50,14 @@ function stopReason(r: string | null): LlmResult["stopReason"] {
  * Claude through the official SDK. Credentials come from the environment
  * (ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, or an `ant auth login` profile).
  */
-export function createAnthropicLlm(opts: { apiKey?: string; model?: string; client?: Pick<Anthropic, "beta"> } = {}): LlmService {
+export function createAnthropicLlm(opts: { apiKey?: string; model?: string; client?: Pick<Anthropic, "beta">; systemCacheTtl?: "5m" | "1h" } = {}): LlmService {
   const client = opts.client ?? new Anthropic(opts.apiKey ? { apiKey: opts.apiKey } : {});
+  /**
+   * How long the instructions and tools (the part that's the same on every message) stay cached.
+   * A team's messages are often 5 to 60 minutes apart: 1 hour keeps them cached between messages
+   * (the write costs 2x instead of 1.25x, so it pays from the third message in the hour).
+   */
+  const systemCache = opts.systemCacheTtl === "1h" ? { type: "ephemeral" as const, ttl: "1h" as const } : { type: "ephemeral" as const };
   /** ANTHROPIC_MODEL: one model for every AI step (e.g. claude-haiku-5-5 to keep costs down). */
   const forced = opts.model?.trim() || undefined;
   /**
@@ -74,7 +80,7 @@ export function createAnthropicLlm(opts: { apiKey?: string; model?: string; clie
         messages: toMessages(req.messages),
         // Prompt caching: the instructions and tools are the same on every message, so mark them
         // (a read costs about a tenth), and let the API cache the growing conversation too.
-        ...(req.system ? { system: [{ type: "text" as const, text: req.system, cache_control: { type: "ephemeral" as const } }] } : {}),
+        ...(req.system ? { system: [{ type: "text" as const, text: req.system, cache_control: systemCache }] } : {}),
         cache_control: { type: "ephemeral" },
         ...(req.tools?.length
           ? {
@@ -101,7 +107,7 @@ export function createAnthropicLlm(opts: { apiKey?: string; model?: string; clie
           // Strict tool schemas have limits (count, size); if the API turns them down, send the same request without strict.
           const e = err as { status?: number; message?: string };
           if (e.status === 400 && strictOk && params.tools?.length && /strict|schema|grammar|too (many|complex|large)/i.test(e.message ?? "")) {
-            console.warn(`[ai] Claude rejected the strict tool schemas (${e.message}); these tools are sent without strict from now on`);
+            console.warn(`[ai] Claude rejected the strict tool schemas for ${params.tools.length} tools (${params.tools.map((t) => (t as { name?: string }).name).join(", ")}): ${e.message}; these tools are sent without strict from now on`);
             notStrict.add(toolKey);
             res = await client.beta.messages.create({ ...params, tools: params.tools.map((t) => ({ ...t, strict: false })) as typeof params.tools });
           } else throw err;

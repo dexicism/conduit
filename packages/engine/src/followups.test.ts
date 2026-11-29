@@ -312,6 +312,11 @@ describe("follow-ups", () => {
     expect(sheets.tabs.Activity!.slice(1).map((r) => r[5])).toEqual(["Status: (empty) -> New", "Status: (empty) -> New"]);
     const [again] = await step("app.sheets.fillEmpty", { sheet: "Enquiries", column: "Status", value: "New", whenColumn: "Owner Name" });
     expect(again).toMatchObject({ filled: 0 });
+    // Numbering rows that have no ID yet.
+    sheets.tabs.Leads = [["Lead ID", "Owner Name"], ["BA-0007", "Mohan"], ["", "Kiran"], ["", ""], ["", "Vikas"]];
+    const [ids] = await step("app.sheets.fillEmpty", { sheet: "Leads", column: "Lead ID", idPrefix: "BA-", whenColumn: "Owner Name" });
+    expect(ids).toMatchObject({ filled: 2, values: ["BA-0008", "BA-0009"] });
+    expect(sheets.tabs.Leads!.map((r) => r[0])).toEqual(["Lead ID", "BA-0007", "BA-0008", "", "BA-0009"]);
   });
 
   it("finds rows with an empty cell, and returns only the columns asked for", async () => {
@@ -326,6 +331,22 @@ describe("follow-ups", () => {
     sheets.tabs.Enquiries.push(["", "9800000104", "", ""]);
     const all = await step("app.sheets.find", { sheet: "Enquiries", column: "any", value: "", match: "notEmpty", columns: "Phone No.", limit: 100 });
     expect(all.map((r) => r["Phone No."])).toEqual(["9800000101", "9800000102", "9800000103", "9800000104"]);
+  });
+
+  it("adds to Notes instead of replacing them, without doubling text", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [["Lead ID", "Owner Name", "Notes", "Status"], ["BA-0001", "Mohan", "old note", "New"], ["BA-0002", "Kiran", "", "New"]];
+    const upd = (value: string, extra: Record<string, unknown> = {}) =>
+      step("app.sheets.update", { sheet: "Enquiries", findBy: "value", column: "Lead ID", value: "BA-0001", match: "equals", appendColumns: "Notes", emptyValues: "keep", columns: [{ key: "Notes", value }, ...((extra.cols as unknown[]) ?? [])] });
+    await upd("called, site visit Tuesday");
+    expect(sheets.tabs.Enquiries![1]![2]).toBe("old note | called, site visit Tuesday");
+    await upd("called, site visit Tuesday"); // the same again: not doubled
+    expect(sheets.tabs.Enquiries![1]![2]).toBe("old note | called, site visit Tuesday");
+    await upd("old note | called, site visit Tuesday | quote sent"); // old + new given anyway: kept as given
+    expect(sheets.tabs.Enquiries![1]![2]).toBe("old note | called, site visit Tuesday | quote sent");
+    await step("app.sheets.updateMany", { sheet: "Enquiries", findColumn: "Lead ID", appendColumns: "Notes", changes: "BA-0001 | Notes = lost, price\nBA-0002 | Notes = first note | Status = Contacted" });
+    expect(sheets.tabs.Enquiries![1]![2]).toBe("old note | called, site visit Tuesday | quote sent | lost, price");
+    expect(sheets.tabs.Enquiries![2]!.slice(2)).toEqual(["first note", "Contacted"]);
   });
 
   it("reads a tab once per AI turn, and again after a change", async () => {

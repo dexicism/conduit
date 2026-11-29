@@ -251,6 +251,33 @@ export function asTyped(v: string | null): string | null {
   return v;
 }
 
+/**
+ * "Add to" columns (e.g. Notes): the new text goes after what's there, joined with " | ",
+ * so a short update can never wipe the old notes. Text that's already there isn't added twice.
+ * Returns null when nothing would change.
+ */
+function appendTo(existing: string, added: string): string | null {
+  const old = existing.trim();
+  const add = added.trim();
+  if (!add) return null;
+  if (!old) return add;
+  if (old.includes(add)) return null;
+  // Given the whole thing (old + new) anyway: keep it as given.
+  if (add.startsWith(old)) return add;
+  return `${old} | ${add}`;
+}
+
+function appendColumnSet(p: Json, header: string[]): Set<number> {
+  return new Set(
+    toText(p.appendColumns)
+      .split(",")
+      .map((n) => n.trim().toLowerCase())
+      .filter(Boolean)
+      .map((n) => header.findIndex((h) => h.trim().toLowerCase() === n))
+      .filter((i) => i >= 0),
+  );
+}
+
 /** The next ID after the highest one in a column: BA-0007 after BA-0006 (at least 4 digits). */
 export function nextId(rows: string[][], col: number, prefix: string): string {
   const re = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\d+)$`, "i");
@@ -414,6 +441,14 @@ const sheetsUpdateMany: AppAction = async (p, services) => {
       changes.push({ col, value: part.slice(eq + 1).trim() });
     }
     if (!changes.length) continue; // nothing usable on this line (already listed in problems)
+    const appendCols = appendColumnSet(p, header);
+    for (let k = changes.length - 1; k >= 0; k--) {
+      const ch = changes[k]!;
+      if (!appendCols.has(ch.col)) continue;
+      const merged = appendTo(cells[ch.col] ?? "", ch.value);
+      if (merged === null) changes.splice(k, 1);
+      else ch.value = merged;
+    }
     const real = changes.filter((c) => (cells[c.col] ?? "") !== c.value);
     if (!real.length) {
       done.push({ key, row, action: "unchanged" });
@@ -490,24 +525,33 @@ const sheetsFillEmpty: AppAction = async (p, services) => {
   const { accessToken } = await account(p, "google", services);
   const id = spreadsheetIdOf(p.spreadsheetId);
   const value = toText(p.value);
-  if (!value.trim()) throw new StepError("Give the value to fill in");
+  const idPrefix = toText(p.idPrefix);
+  if (!value.trim() && !idPrefix.trim()) throw new StepError("Give the value to fill in (or an ID prefix to number the rows)");
   const { header, rows } = await readTable(services, accessToken, id, p.sheet);
   const col = columnIndex(header, toText(p.column));
   const when = toText(p.whenColumn).trim() ? columnIndex(header, toText(p.whenColumn)) : -1;
   const targets = rows
     .map((cells, i) => ({ cells, row: i + 2 }))
     .filter((r) => !(r.cells[col] ?? "").trim() && (when >= 0 ? (r.cells[when] ?? "").trim() : r.cells.some((c) => c.trim())));
+  // With an ID prefix each row gets the next ID (BA-0162, BA-0163 …) instead of one value.
+  const seen = rows.map((r) => [...r]);
+  const values = targets.map((t) => {
+    if (!idPrefix.trim()) return value;
+    const next = nextId(seen, col, idPrefix);
+    seen[t.row - 2]![col] = next;
+    return next;
+  });
   if (targets.length) {
     const res = await callJson(services, {
       method: "POST",
       url: `https://sheets.googleapis.com/v4/spreadsheets/${id}/values:batchUpdate`,
       headers: { authorization: `Bearer ${accessToken}` },
-      body: { valueInputOption: "USER_ENTERED", data: targets.map((t) => ({ range: sheetRange(p.sheet, `${columnLetter(col)}${t.row}`), values: [[asTyped(value)]] })) },
+      body: { valueInputOption: "USER_ENTERED", data: targets.map((t, i) => ({ range: sheetRange(p.sheet, `${columnLetter(col)}${t.row}`), values: [[asTyped(values[i]!)]] })) },
     });
     if (res.status >= 400) throw googleError(res, "Google Sheets");
-    await logActivity(services, accessToken, id, p, targets.map((t) => ({ row: t.row, name: nameOf(header, t.cells), change: `${header[col]}: (empty) -> ${value}` })));
+    await logActivity(services, accessToken, id, p, targets.map((t, i) => ({ row: t.row, name: nameOf(header, t.cells), change: `${header[col]}: (empty) -> ${values[i]}` })));
   }
-  return { filled: targets.length, rows: targets.map((t) => t.row), names: targets.map((t) => nameOf(header, t.cells)) };
+  return { filled: targets.length, rows: targets.map((t) => t.row), names: targets.map((t) => nameOf(header, t.cells)), values };
 };
 
 const sheetsRead: AppAction = async (p, services) => {
@@ -751,6 +795,14 @@ const sheetsUpdate: AppAction = async (p, services) => {
   }
 
   const before = rows[rowNumber - 2] ?? header.map(() => "");
+  const appendCols = appendColumnSet(p, header);
+  for (let k = changes.length - 1; k >= 0; k--) {
+    const c = changes[k]!;
+    if (!appendCols.has(c.col)) continue;
+    const merged = appendTo(before[c.col] ?? "", c.value);
+    if (merged === null) changes.splice(k, 1);
+    else c.value = merged;
+  }
   const ids = idOptions(p, header);
   if (ids && !(before[ids.idCol] ?? "").trim() && before.some((v) => v.trim()) && !changes.some((c) => c.col === ids.idCol)) {
     changes.push({ col: ids.idCol, value: nextId(rows, ids.idCol, ids.idPrefix) });

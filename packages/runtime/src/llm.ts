@@ -43,7 +43,8 @@ export function llmFromEnv(env: NodeJS.ProcessEnv = process.env): { provider: Ll
     return { provider: "gemini", llm: createGeminiLlm({ apiKey, model: env.GEMINI_MODEL, ...(fallbackModels ? { fallbackModels } : {}), ...(timeout > 0 ? { timeoutMs: timeout } : {}) }) };
   }
   if (choice === "anthropic" || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN) {
-    const claude = createAnthropicLlm({ model: env.ANTHROPIC_MODEL });
+    // ANTHROPIC_SYSTEM_CACHE_TTL: how long instructions and tools stay cached, 1h (default) or 5m.
+    const claude = createAnthropicLlm({ model: env.ANTHROPIC_MODEL, systemCacheTtl: env.ANTHROPIC_SYSTEM_CACHE_TTL?.trim() === "5m" ? "5m" : "1h" });
     // Claude can't listen to voice notes. Something else writes them out first:
     // Whisper on Groq (GROQ_API_KEY), then Gemini (GEMINI_API_KEY) if Groq fails or is out of requests.
     const ears: Transcriber[] = [];
