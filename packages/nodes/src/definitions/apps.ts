@@ -810,7 +810,55 @@ export const driveRead: NodeDefinition = {
   outputSample: { id: "1AbCdEfGhIjKlMnOp", name: "notes.txt", mimeType: "text/plain", content: "Hello" },
 };
 
+export const mapsPlace: NodeDefinition = {
+  ...action,
+  type: "app.maps.place",
+  name: "Maps: find a place",
+  description:
+    "Reads a Google Maps link (also maps.app.goo.gl short links), a shared WhatsApp location or coordinates, or finds a place by name, and gives back the address, area, sector, city, PIN code, coordinates and a map link. Uses OpenStreetMap (free, no account).",
+  icon: "MapPin",
+  keywords: ["map", "maps", "location", "address", "place", "pin", "geocode", "sector", "area", "link", "directions"],
+  asTool: {
+    name: "find_place",
+    description: "Read a map link or shared location (where is it: address, area, sector, city), or find a place by name and get its map link.",
+  },
+  fields: [
+    {
+      kind: "string",
+      name: "place",
+      label: "Map link, location or place",
+      required: true,
+      aiFill: true,
+      placeholder: "https://maps.app.goo.gl/… or BPTP Sector 70, Gurugram",
+      description: "A Google Maps link, coordinates (28.39, 77.02), a shared WhatsApp location, or a place name or address to find.",
+    },
+    {
+      kind: "string",
+      name: "near",
+      label: "Usual area",
+      expression: false,
+      placeholder: "Gurugram, Haryana",
+      description: "Searches look here first, so 'Sector 70' finds the one in your city. Leave empty to search all of India.",
+    },
+  ],
+  outputSample: {
+    found: true,
+    source: "link",
+    precision: "exact",
+    latitude: 28.3947,
+    longitude: 77.0223,
+    address: "Sector 70, Gurugram, Haryana, 122015, India",
+    area: "Sector 70",
+    sector: "Sector 70",
+    city: "Gurugram",
+    state: "Haryana",
+    pincode: "122015",
+    mapLink: "https://maps.google.com/?q=28.3947,77.0223",
+  },
+};
+
 export const APP_ACTION_DEFINITIONS: readonly NodeDefinition[] = [
+  mapsPlace,
   telegramSend,
   slackSend,
   whatsappSend,

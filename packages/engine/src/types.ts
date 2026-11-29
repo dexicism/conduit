@@ -22,6 +22,8 @@ export interface HttpResponse {
   status: number;
   headers: Record<string, string>;
   body: unknown;
+  /** Where the response came from, after any redirects. */
+  url?: string;
 }
 
 export interface CodeRunResult {

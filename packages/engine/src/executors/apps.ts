@@ -3,6 +3,7 @@ import type { EngineServices, Executor, HttpResponse, IntegrationServices, Item 
 import { StepError, SHARED_MEMORY } from "../types";
 import { parseJsonParam, toNumber, toText } from "../values";
 import { MORE_APP_ACTIONS } from "./apps-more";
+import { mapsPlace } from "./maps";
 import { WHATSAPP_WEB_ACTIONS } from "./apps-whatsapp-web";
 
 type Json = Record<string, unknown>;
@@ -1344,6 +1345,7 @@ export const APP_ACTIONS: Record<string, AppAction> = {
   "app.sheets.update": sheetsUpdate,
   "app.postgres.query": postgresQuery,
   "app.smtp.send": smtpSend,
+  "app.maps.place": mapsPlace,
 };
 
 /** Runs the action once per input item; list results become one item each. */

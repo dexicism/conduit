@@ -167,7 +167,7 @@ export function createHttpClient(opts: { allowPrivateNetwork: boolean; retryDela
           /* keep text */
         }
       }
-      return { status: res.status, headers, body: parsed };
+      return { status: res.status, headers, body: parsed, url: url.href };
     }
     throw new StepError(`Too many redirects (more than ${MAX_REDIRECTS})`);
   };
