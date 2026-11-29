@@ -485,8 +485,10 @@ const sheetsFind: AppAction = async (p, services) => {
       if (found.length < limit) found.push({ found: true, ...(many ? { tab: String(tab) } : {}), ...rowObject(header, cells, i + 2) });
     }
   }
-  // More matches than shown: say so on the first one (an AI counting the list would be wrong otherwise).
-  if (total > found.length && found[0]) found[0] = { ...found[0], totalMatches: total, note: `Only the first ${found.length} of ${total} matching rows are listed` };
+  // The exact number of matches, so an AI doesn't have to count the list (and when there are more than shown, it says so).
+  // Every row carries it (same shape for each item in a workflow).
+  for (let i = 0; i < found.length; i++) found[i] = { ...found[i], totalMatches: total };
+  if (found[0] && total > found.length) found[0] = { ...found[0], note: `Only the first ${found.length} of ${total} matching rows are listed` };
   if (p.ifNothing === "widen" && how !== "phone" && found.length < 5) {
     // Few or no hits: also try every column, then spellings that are close (Rajesh / Rajes, Mohit / Mohith).
     // Close spellings are added even when something matched, because a word can match the wrong row
@@ -620,7 +622,7 @@ const DONE = new Set(["done", "closed", "complete", "completed", "cancelled", "c
 function taskColumns(header: string[]) {
   const find = (...names: string[]) => header.findIndex((h) => names.includes(h.trim().toLowerCase()));
   return {
-    id: find("id", "task id", "#"),
+    id: find("id", "task id", "lead id", "#"),
     task: find("task", "what", "description", "todo"),
     customer: find("customer", "client", "about", "party", "company", "customer name", "client name", "owner name", "lead", "name"),
     assignee: find("assigned to", "assignee", "owner", "who", "employee"),
@@ -776,6 +778,12 @@ const tasksDue: AppAction = async (p, services) => {
   const who = norm(toText(p.assignee));
   const cell = (r: string[], c: number) => (c >= 0 ? (r[c] ?? "").trim() : "");
 
+  // Extra columns to show with each task ("Meeting / Visit, Last Call Result").
+  const extra = toText(p.extraColumns)
+    .split(",")
+    .map((n) => n.trim())
+    .filter(Boolean)
+    .map((n) => ({ name: header[columnIndex(header, n)]!, c: columnIndex(header, n) }));
   const tasks = rows
     .map((r, i) => {
       const due = dueDay(cell(r, col.due));
@@ -800,6 +808,7 @@ const tasksDue: AppAction = async (p, services) => {
         /** Days past due: 0 = due today, negative = still to come, null = no date. */
         overdueDays,
         createdBy: cell(r, col.createdBy) || null,
+        ...(extra.length ? { more: Object.fromEntries(extra.map((x) => [x.name, cell(r, x.c)]).filter(([, v]) => v)) } : {}),
       };
     })
     .filter((t) => t.what && !closed.has(t.status.toLowerCase()))
@@ -812,9 +821,10 @@ const tasksDue: AppAction = async (p, services) => {
     })
     .sort((a, b) => (b.overdueDays ?? -9999) - (a.overdueDays ?? -9999));
 
+  const more = (t: (typeof tasks)[number]) => ("more" in t && t.more ? Object.entries(t.more).map(([k, v]) => ` · ${k}: ${v}`).join("") : "");
   const when = (d: number | null) => (d === null ? "no due date" : d > 1 ? `${d} days overdue` : d === 1 ? "1 day overdue" : d === 0 ? "due today" : d === -1 ? "due tomorrow" : `due in ${-d} days`);
   const line = (t: (typeof tasks)[number]) =>
-    `• ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}${t.customerPhone ? `, ${t.customerPhone}` : ""}: ${when(t.overdueDays)}${t.status ? `, ${t.status}` : ""}${t.id ? ` [${t.id}]` : ""}`;
+    `• ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}${t.customerPhone ? `, ${t.customerPhone}` : ""}: ${when(t.overdueDays)}${t.status ? `, ${t.status}` : ""}${t.id ? ` [${t.id}]` : ""}${more(t)}`;
   if (p.output === "person") {
     const groups = new Map<string, typeof tasks>();
     for (const t of tasks) {
@@ -837,7 +847,7 @@ const tasksDue: AppAction = async (p, services) => {
   if (p.output === "summary") {
     const byPerson: Record<string, number> = {};
     for (const t of tasks) byPerson[t.assignedTo ?? "Unassigned"] = (byPerson[t.assignedTo ?? "Unassigned"] ?? 0) + 1;
-    const lines = tasks.map((t) => `• ${t.assignedTo ?? "Unassigned"}: ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}, ${when(t.overdueDays)}${t.id ? ` [${t.id}]` : ""}`);
+    const lines = tasks.map((t) => `• ${t.assignedTo ?? "Unassigned"}: ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}, ${when(t.overdueDays)}${t.id ? ` [${t.id}]` : ""}${more(t)}`);
     return {
       today,
       count: tasks.length,

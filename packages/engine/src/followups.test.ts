@@ -220,7 +220,20 @@ describe("follow-ups", () => {
     expect(out[0]).toMatchObject({ totalMatches: 5, note: "Only the first 2 of 5 matching rows are listed" });
     const all = await step("app.sheets.find", { sheet: "Enquiries", column: "Status", value: "Won", match: "equals", limit: 5 });
     expect(all).toHaveLength(2);
-    expect(all[0]!.totalMatches).toBeUndefined();
+    expect(all[0]).toMatchObject({ totalMatches: 2 });
+    expect(all[0]!.note).toBeUndefined();
+  });
+
+  it("shows extra columns (meeting time, last call) with each lead in a follow-up list", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Assigned To", "Status", "Next Follow-up", "Meeting / Visit", "Last Call Result"],
+      ["BA-0007", "Mohan", "Ravi", "Contacted", "26-11-26", "26-11-26 15:00", "Talked"],
+      ["BA-0008", "Kiran", "Ravi", "Won", "26-11-26", "", ""],
+    ];
+    const [out] = await step("app.tasks.due", { sheet: "Enquiries", which: "due", output: "summary", timezone: "Asia/Kolkata", closedStatuses: "Won, Lost", extraColumns: "Meeting / Visit, Last Call Result" });
+    expect(out!.text).toContain("• Ravi: Mohan, due today [BA-0007] · Meeting / Visit: 26-11-26 15:00 · Last Call Result: Talked");
+    expect(out!.text).not.toContain("Kiran");
   });
 
   it("reads a tab once per AI turn, and again after a change", async () => {

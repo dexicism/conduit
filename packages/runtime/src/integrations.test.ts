@@ -1130,10 +1130,10 @@ describe("Sheets find and update, and reading pictures", () => {
 
     const found = await one("app.sheets.find", { column: "email", value: "EXAMPLE.com", match: "contains" });
     expect(found.output("s")).toEqual([
-      { found: true, row: 2, Name: "Ana", Email: "ana@example.com", Plan: "pro" },
-      { found: true, row: 3, Name: "Ben", Email: "ben@example.com", Plan: "free" },
+      { found: true, row: 2, Name: "Ana", Email: "ana@example.com", Plan: "pro", totalMatches: 2 },
+      { found: true, row: 3, Name: "Ben", Email: "ben@example.com", Plan: "free", totalMatches: 2 },
     ]);
-    expect((await one("app.sheets.find", { column: "Name", value: "  ben " })).output("s")).toEqual([{ found: true, row: 3, Name: "Ben", Email: "ben@example.com", Plan: "free" }]);
+    expect((await one("app.sheets.find", { column: "Name", value: "  ben " })).output("s")).toEqual([{ found: true, row: 3, Name: "Ben", Email: "ben@example.com", Plan: "free", totalMatches: 1 }]);
     expect((await one("app.sheets.find", { column: "Name", value: "Zed" })).output("s")).toEqual([{ found: false, row: null }]);
     const badCol = await one("app.sheets.find", { column: "Phone", value: "1" });
     expect(badCol.done.error?.message).toMatch(/No column named "Phone". The sheet has: Name, Email, Plan/);
