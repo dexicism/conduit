@@ -140,13 +140,23 @@ export function parseWhen(text: string, now: Date, tz: string): Date {
     const t = clock(date[4], date[5], date[6]);
     return wallTime(Number(date[1]), Number(date[2]), Number(date[3]), t.hour, t.min, tz);
   }
+  // Day first, the way dates are written in India: 28-11-26 09:00, 28/11/2026 9:30 pm, 28.11.26
+  const dmy = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})(?:,? (?:at )?(\d{1,2})(?:[:.](\d{2}))? ?(am|pm)?)?$/.exec(s);
+  if (dmy) {
+    const t = clock(dmy[4], dmy[5], dmy[6]);
+    const year = dmy[3]!.length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+    const month = Number(dmy[2]);
+    const dom = Number(dmy[1]);
+    if (month < 1 || month > 12 || dom < 1 || dom > 31) throw new StepError(`"${text}" isn't a valid date`);
+    return wallTime(year, month, dom, t.hour, t.min, tz);
+  }
   const day = /^(today|tomorrow)(?: (?:at )?(\d{1,2})(?::(\d{2}))? ?(am|pm)?)?$/.exec(s);
   if (day) {
     const t = clock(day[2], day[3], day[4]);
     const base = new Date(Date.UTC(today.y, today.m - 1, today.d + (day[1] === "tomorrow" ? 1 : 0)));
     return wallTime(base.getUTCFullYear(), base.getUTCMonth() + 1, base.getUTCDate(), t.hour, t.min, tz);
   }
-  throw new StepError(`Couldn't read "${text}" as a time. Use 2026-11-28 09:00, tomorrow 9am, or in 2 hours.`);
+  throw new StepError(`Couldn't read "${text}" as a time. Use 28-11-26 09:00, tomorrow 9am, or in 2 hours.`);
 }
 
 const schedule: Action = async (p, services) => {

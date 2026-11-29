@@ -2,7 +2,7 @@ import type { LlmRequest, LlmService } from "@conduit/engine";
 import { describe, expect, it } from "vitest";
 import { createAnthropicLlm } from "./llm-anthropic";
 import { llmFromEnv, withVoiceNotes } from "./llm";
-import { createGroqTranscriber } from "./transcribe-groq";
+import { createGroqTranscriber, looksRight } from "./transcribe-groq";
 
 /** A pretend Anthropic client that records what it was sent. */
 function fakeClient() {
@@ -145,6 +145,22 @@ describe("Claude", () => {
     fail = true;
     await withVoiceNotes(main, [groq, backup]).chat(ask({ messages: [{ role: "user", content: [{ type: "image", mimetype: "audio/ogg", base64: "T2dnUwAD".repeat(20) }] }] }));
     expect(seen[0]!.messages[0]!.content[0]).toEqual({ type: "text", text: "[Voice note] Vikas ka order" });
+
+    // A short Hindi note taken for Icelandic: asked again, told it's Hindi.
+    const langs: Array<string | null> = [];
+    const misheard = createGroqTranscriber({
+      apiKey: "gsk_test",
+      fetch: (async (_u: string, init: RequestInit) => {
+        const lang = (init.body as FormData).get("language") as string | null;
+        langs.push(lang);
+        return new Response(JSON.stringify(lang === "hi" ? { text: "Meri awaaz aa rahi hai?", language: "hindi" } : { text: "Og mirjöfðaríu", language: "icelandic" }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    expect(await misheard({ base64: "T2dn", mimetype: "audio/ogg" })).toBe("Meri awaaz aa rahi hai?");
+    expect(langs).toEqual([null, "hi"]);
+    expect(looksRight("Kiran ko kal call karna hai", "english")).toBe(true);
+    expect(looksRight("मोहन का कोटेशन भेज दो", "hindi")).toBe(true);
+    expect(looksRight("Og mirjöfðaríu", "english")).toBe(false);
 
     // GROQ_API_KEY alone is enough to hear voice notes with Claude.
     expect(llmFromEnv({ AI_PROVIDER: "anthropic", ANTHROPIC_API_KEY: "sk-ant-test", GROQ_API_KEY: "gsk_test" } as NodeJS.ProcessEnv).provider).toBe("anthropic");

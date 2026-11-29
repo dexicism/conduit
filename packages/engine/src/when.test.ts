@@ -17,6 +17,11 @@ describe("parseWhen (reminder times)", () => {
     expect(parseWhen("in 1 week", now, tz).toISOString()).toBe("2026-12-03T09:30:00.000Z");
     expect(parseWhen("2026-11-28T09:00:00+05:30", now, "UTC").toISOString()).toBe("2026-11-28T03:30:00.000Z");
     expect(parseWhen("2026-11-28 09:00", now, "UTC").toISOString()).toBe("2026-11-28T09:00:00.000Z");
+    // Day first, as written in India (what the AI and the team type).
+    expect(parseWhen("28-11-26 09:00", now, tz).toISOString()).toBe("2026-11-28T03:30:00.000Z");
+    expect(parseWhen("03-12-26 10:00", now, tz).toISOString()).toBe("2026-12-03T04:30:00.000Z");
+    expect(parseWhen("28/11/2026 6:30 pm", now, tz).toISOString()).toBe("2026-11-28T13:00:00.000Z");
+    expect(parseWhen("28.11.26", now, tz).toISOString()).toBe("2026-11-28T03:30:00.000Z");
     // Across a daylight-saving change.
     expect(parseWhen("2026-03-30 09:00", now, "Europe/London").toISOString()).toBe("2026-03-30T08:00:00.000Z");
   });
@@ -24,5 +29,6 @@ describe("parseWhen (reminder times)", () => {
     expect(() => parseWhen("next friday-ish", now, tz)).toThrow(/Couldn't read/);
     expect(() => parseWhen("2026-11-28 25:00", now, tz)).toThrow(/isn't a valid time/);
     expect(() => parseWhen("", now, tz)).toThrow(/empty/);
+    expect(() => parseWhen("32-13-26 10:00", now, tz)).toThrow(/isn't a valid date/);
   });
 });
