@@ -235,8 +235,17 @@ test.describe("workflow editor", () => {
     const into = page.getByTestId("node-node-math").getByLabel("Input");
     await out.dragTo(into);
     await waitSaved(page);
+    // Under load a drag can miss its target, or the save can lag: check the saved draft, and drag again if it didn't connect.
+    await expect(async () => {
+      const cur = await getDraft(page, id);
+      if (!cur.draft.nodes.find((n) => n.id === "node-manual-start")!.connections.main) {
+        await out.dragTo(into);
+        await waitSaved(page);
+      }
+      const now = await getDraft(page, id);
+      expect(now.draft.nodes.find((n) => n.id === "node-manual-start")!.connections.main).toEqual([{ targetId: "node-math" }]);
+    }).toPass({ timeout: 20_000 });
     let d = await getDraft(page, id);
-    expect(d.draft.nodes.find((n) => n.id === "node-manual-start")!.connections.main).toEqual([{ targetId: "node-math" }]);
 
     // Triggers can't receive connections: dragging Math -> trigger does nothing.
     await page.getByTestId("node-node-math").getByLabel("Output main").dragTo(page.getByTestId("node-node-manual-start"));

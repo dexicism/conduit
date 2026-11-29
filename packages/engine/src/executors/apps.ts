@@ -570,6 +570,8 @@ const digits = (v: string) => v.replace(/\D/g, "");
 
 /** Compares one cell to what we're looking for. Phone numbers match on their digits, so "+91 98123-45678" finds "9812345678". */
 function cellMatches(cell: string, wanted: string, how: string): boolean {
+  if (how === "empty") return !cell.trim();
+  if (how === "notEmpty") return Boolean(cell.trim());
   if (how === "contains") return norm(cell).includes(norm(wanted));
   if (how === "phone") {
     const b = digits(wanted).replace(/^0+/, "");
@@ -606,9 +608,17 @@ const sheetsFind: AppAction = async (p, services) => {
   const column = toText(p.column).trim();
   const anyColumn = ANY_COLUMN.has(column.toLowerCase());
   const wanted = toText(p.value);
-  if (!wanted.trim()) throw new StepError("The value to find is empty");
   const how = toText(p.match) || "equals";
+  const blankSearch = how === "empty" || how === "notEmpty";
+  if (!wanted.trim() && !blankSearch) throw new StepError("The value to find is empty");
+  if (how === "empty" && anyColumn) throw new StepError("Pick one column to check for empty cells");
   const limit = Math.min(500, Math.max(1, Math.floor(toNumber(p.limit ?? 50, "Max rows"))));
+  // Only some columns in each result (a long list costs less), plus the row and tab.
+  const only = toText(p.columns)
+    .split(",")
+    .map((c) => c.trim().toLowerCase())
+    .filter(Boolean);
+  const trim = (o: Json): Json => (only.length ? Object.fromEntries(Object.entries(o).filter(([k]) => ["found", "tab", "row"].includes(k) || only.includes(k.toLowerCase()))) : o);
   // Several tabs at once: "Enquiries, Architect Data". Each row says which tab it's from.
   const tabs = toText(p.sheet).split(",").map((t) => t.trim()).filter(Boolean);
   const many = tabs.length > 1;
@@ -627,7 +637,9 @@ const sheetsFind: AppAction = async (p, services) => {
     for (let i = 0; i < rows.length; i++) {
       const cells = rows[i]!;
       const hit = anyColumn
-        ? how === "phone"
+        ? how === "notEmpty"
+          ? cells.some((c) => c.trim()) // every row with anything in it
+          : how === "phone"
           ? cells.some((c) => cellMatches(c, wanted, "phone"))
           : how === "contains"
             ? rowHasWords(cells, wanted)
@@ -635,14 +647,14 @@ const sheetsFind: AppAction = async (p, services) => {
         : cellMatches(cells[col] ?? "", wanted, how);
       if (!hit) continue;
       total++;
-      if (found.length < limit) found.push({ found: true, ...(many ? { tab: String(tab) } : {}), ...rowObject(header, cells, i + 2) });
+      if (found.length < limit) found.push(trim({ found: true, ...(many ? { tab: String(tab) } : {}), ...rowObject(header, cells, i + 2) }));
     }
   }
   // The exact number of matches, so an AI doesn't have to count the list (and when there are more than shown, it says so).
   // Every row carries it (same shape for each item in a workflow).
   for (let i = 0; i < found.length; i++) found[i] = { ...found[i], totalMatches: total };
   if (found[0] && total > found.length) found[0] = { ...found[0], note: `Only the first ${found.length} of ${total} matching rows are listed` };
-  if (p.ifNothing === "widen" && how !== "phone" && found.length < 5) {
+  if (p.ifNothing === "widen" && how !== "phone" && !blankSearch && found.length < 5) {
     // Few or no hits: also try every column, then spellings that are close (Rajesh / Rajes, Mohit / Mohith).
     // Close spellings are added even when something matched, because a word can match the wrong row
     // (a name inside someone else's address) while the person meant is spelled a bit differently.

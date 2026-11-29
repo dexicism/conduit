@@ -111,10 +111,17 @@ export const excelExecutor: Executor = async (ctx) => {
       if (col && c < 0) throw new StepError(`No column named "${col}". The sheet has: ${t.header.filter(Boolean).join(", ")}`);
       const keep = t.header.map((h, k) => (h.trim() || t.rows.some((r) => (r[k] ?? "").trim()) ? k : -1)).filter((k) => k >= 0);
       header = keep.map((k) => t.header[k] || `Column ${k + 1}`);
-      rows = t.rows
-        .filter((r) => r.some((x) => x.trim()))
-        .filter((r) => !want || (c >= 0 ? (r[c] ?? "").toLowerCase().includes(want) : r.join(" ").toLowerCase().includes(want)))
-        .map((r) => keep.map((k) => r[k] ?? ""));
+      const picked = t.rows
+        .map((r, i) => ({ r, sheetRow: i + 2 }))
+        .filter(({ r }) => r.some((x) => x.trim()))
+        .filter(({ r }) => !want || (c >= 0 ? (r[c] ?? "").toLowerCase().includes(want) : r.join(" ").toLowerCase().includes(want)));
+      rows = picked.map(({ r }) => keep.map((k) => r[k] ?? ""));
+      // A numbering column first: 1, 2, 3 … ("serial"), or the row number in the sheet ("sheet").
+      const numbering = toText(p.rowNumbers).trim().toLowerCase();
+      if (numbering === "serial" || numbering === "sheet") {
+        header = [numbering === "serial" ? "S.No." : "Row", ...header];
+        rows = rows.map((r, i) => [String(numbering === "serial" ? i + 1 : picked[i]!.sheetRow), ...r]);
+      }
     } else {
       const objs = parseRows(p.rows);
       if (!objs.length) throw new StepError("The table is empty. Write lines like 'Name | Phone' with one line per row.");

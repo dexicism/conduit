@@ -314,6 +314,20 @@ describe("follow-ups", () => {
     expect(again).toMatchObject({ filled: 0 });
   });
 
+  it("finds rows with an empty cell, and returns only the columns asked for", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [["Owner Name", "Phone No.", "Status", "Notes"], ["Mohan", "9800000101", "New", "x"], ["Kiran", "9800000102", "", "y"], ["Vikas", "9800000103", " ", "z"]];
+    const out = await step("app.sheets.find", { sheet: "Enquiries", column: "Status", value: "", match: "empty", columns: "Owner Name, Status", limit: 100 });
+    expect(out).toEqual([
+      { found: true, row: 3, "Owner Name": "Kiran", Status: "", totalMatches: 2 },
+      { found: true, row: 4, "Owner Name": "Vikas", Status: " ", totalMatches: 2 },
+    ]);
+    // Every row that has anything in it, even without a name.
+    sheets.tabs.Enquiries.push(["", "9800000104", "", ""]);
+    const all = await step("app.sheets.find", { sheet: "Enquiries", column: "any", value: "", match: "notEmpty", columns: "Phone No.", limit: 100 });
+    expect(all.map((r) => r["Phone No."])).toEqual(["9800000101", "9800000102", "9800000103", "9800000104"]);
+  });
+
   it("reads a tab once per AI turn, and again after a change", async () => {
     const { sheets, services } = setup();
     const find = (id: string) => ({

@@ -552,10 +552,13 @@ const matchField: ParamField = {
   name: "match",
   label: "Match",
   default: "equals",
+  aiFill: true,
   options: [
     { value: "equals", label: "Is exactly (ignoring case and spaces)" },
     { value: "contains", label: "Contains" },
     { value: "phone", label: "Same phone number (compares digits only)" },
+    { value: "empty", label: "Is empty (value not needed)" },
+    { value: "notEmpty", label: "Is not empty (value not needed)" },
   ],
 };
 
@@ -593,6 +596,7 @@ export const sheetsFind: NodeDefinition = {
       description: "Good for AI tools and names typed from memory: Rajes also finds Rajesh. Close matches have closeMatch = true.",
     },
     { kind: "number", name: "limit", label: "Max rows", default: 50, min: 1, max: 500 },
+    { kind: "string", name: "columns", label: "Only these columns", expression: false, placeholder: "Owner Name, Status (empty: all)", description: "Return just these columns for each row (plus the row number), so long lists stay short." },
   ],
   outputSample: { found: true, row: 7, Name: "Mehta Traders", Phone: "9812345678", Status: "Quoted" },
 };
