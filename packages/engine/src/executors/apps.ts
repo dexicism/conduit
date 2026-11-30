@@ -974,13 +974,17 @@ function rupees(v: string): string {
   return /^(rs|₹)/i.test(s) ? s : `Rs ${s}`;
 }
 
-/** Notes kept as "old | older | newest": the newest in full, and the one before it (with how many more there are). */
+/** Notes kept as "old | older | newest": the newest in full, then the two before it (with how many more there are). */
 function noteLines(v: string): string[] {
   const parts = v.split(/\s+\|\s+/).map((x) => x.trim()).filter(Boolean);
   if (!parts.length) return [];
   const cut = (x: string, n: number) => (x.length > n ? `${x.slice(0, n - 1)}…` : x);
   const lines = [`📝 ${cut(parts.at(-1)!, 260)}`];
-  if (parts.length > 1) lines.push(`📝 Earlier: ${cut(parts.at(-2)!, 160)}${parts.length > 2 ? ` (+${parts.length - 2} older in the sheet)` : ""}`);
+  const earlier = parts.slice(0, -1).reverse().slice(0, 2);
+  earlier.forEach((x, i) => {
+    const more = i === earlier.length - 1 && parts.length > 3 ? ` (+${parts.length - 3} older in the sheet)` : "";
+    lines.push(`📝 Earlier: ${cut(x, 160)}${more}`);
+  });
   return lines;
 }
 
@@ -1085,7 +1089,56 @@ export function leadCardText(header: string[], cells: string[], today: string): 
   if (quote.length) add("💰", `Quote: ${quote.join(" · ")}`);
   if (get("lost reason") || /^(lost|not interested)$/i.test(status)) add("❌", `Lost reason: ${get("lost reason") || "not recorded"}`);
   add("🤝", get("referred by") && `Referred by: ${get("referred by")}`);
+  // Where the lead came from and when it was added; the e-mail if there is one.
+  const added = get("added on") ? `added ${get("added on")}${get("added by") ? ` by ${get("added by")}` : ""}` : "";
+  add("🗂", join(get("source") && `Source: ${get("source")}`, added));
+  add("✉️", get("e-mail", "email"));
   return lines.join("\n");
+}
+
+/**
+ * [[card BA-0072]] in a message: replaced by that lead's full card when the message goes out.
+ * [[card BA-0072 | Quote is 35 days old, decide now]] adds the point as a last line ("👉 …").
+ * A list number right before it ("1. [[card …]]") starts the card's first line.
+ */
+const CARD_MARKER = /\[\[\s*card\s*:?\s*([^\]|]+?)\s*(?:\|\s*([^\]]*?)\s*)?\]\]/gi;
+const NUMBERED_MARKER = /^[ \t]*(\d{1,3}[.)])[ \t]*(\[\[\s*card\b[^\]]*\]\])[ \t]*$/gim;
+
+/** Blank lines kept to one, no trailing spaces, so blocks sit apart evenly. */
+function tidySpacing(text: string): string {
+  return text.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * Card markers ([[card BA-0072]], or a name or phone) become the lead's card from the sheet, set apart by
+ * blank lines. Each lead's card appears once per message; a marker that matches no lead (or several) is
+ * dropped, so a message is never held up by it. Without a sheet to read, the markers are just taken out.
+ */
+export async function expandCardMarkers(
+  text: string,
+  where: { credential: unknown; spreadsheetId: unknown; sheet: unknown; timezone?: unknown },
+  services: EngineServices,
+): Promise<{ text: string; cards: string[]; dropped: string[] }> {
+  const keys = [...new Set([...text.matchAll(CARD_MARKER)].map((m) => m[1]!.trim()))];
+  if (!keys.length) return { text, cards: [], dropped: [] };
+  if (!toText(where.spreadsheetId).trim() || !toText(where.credential).trim()) return { text: tidySpacing(text.replace(CARD_MARKER, "")), cards: [], dropped: keys };
+  const found = await leadCards(where, services, keys);
+  const byKey = new Map(found.cards.map((c) => [norm(c.key), c]));
+  const used = new Set<number>();
+  const cards: string[] = [];
+  const card = (k: string, note: string | undefined, number = "") => {
+    const c = byKey.get(norm(k.trim()));
+    const point = (note ?? "").trim();
+    // A lead not found, or already shown in this message: only the point (if any) stays.
+    if (!c || used.has(c.row)) return point ? `${number ? `${number} ` : ""}👉 ${point}` : "";
+    used.add(c.row);
+    cards.push(c.name);
+    return `\n\n${number ? `${number} ` : ""}${c.text}${point ? `\n👉 ${point}` : ""}\n\n`;
+  };
+  const out = text
+    .replace(NUMBERED_MARKER, (_m, number: string, marker: string) => marker.replace(CARD_MARKER, (_x, k: string, note?: string) => card(k, note, number)))
+    .replace(CARD_MARKER, (_m, k: string, note?: string) => card(k, note));
+  return { text: tidySpacing(out), cards, dropped: keys.filter((k) => !byKey.has(norm(k))) };
 }
 
 /** "BA-0016, Mohan" or one per line: the leads someone wants details of. */
@@ -1878,11 +1931,14 @@ const followupAsk: AppAction = async (p, services) => {
       note: `${person} doesn't get tracked questions or reminders. Put this in the report for the owner instead; if the owner asked for it, send it once as a normal message.`,
     };
   }
+  const leadsAt = { credential: p.credential, spreadsheetId: p.spreadsheetId, sheet: toText(p.leadsSheet).trim() || "Enquiries", timezone: p.timezone };
+  question = (await expandCardMarkers(question, leadsAt, services)).text;
   const wanted = leadList(p.leads);
   if (wanted.length) {
-    const found = await leadCards({ credential: p.credential, spreadsheetId: p.spreadsheetId, sheet: toText(p.leadsSheet).trim() || "Enquiries", timezone: p.timezone }, services, wanted);
+    const found = await leadCards(leadsAt, services, wanted);
     if (found.problems.length) throw new StepError(`Not asked: ${found.problems.join("; ")}`);
-    question = [question, ...found.cards.map((c) => c.text)].join("\n\n");
+    // A lead whose card is already in the question (from a marker) isn't added twice.
+    question = [question, ...found.cards.filter((c) => !question.includes(c.text)).map((c) => c.text)].join("\n\n");
   }
   question = hideText(question, p.hidePattern);
   let phone = toText(p.phone).trim();
@@ -2026,14 +2082,15 @@ function whatsappMarkup(text: string): string {
  * to the same person recently comes back as alreadySent instead of going out again.
  */
 const whatsappWebSend: AppAction = async (p, services) => {
-  let text = toText(p.text);
+  const where = { credential: p.cardsCredential, spreadsheetId: p.cardsSpreadsheetId, sheet: p.cardsSheet, timezone: p.timezone };
+  let text = (await expandCardMarkers(toText(p.text), where, services)).text;
   const wanted = leadList(p.leads);
   let cards: Array<{ name: string; text: string }> = [];
   if (wanted.length) {
     const found = await leadCards({ credential: p.cardsCredential, spreadsheetId: p.cardsSpreadsheetId, sheet: p.cardsSheet, timezone: p.timezone }, services, wanted);
     if (found.problems.length) throw new StepError(`Not sent: ${found.problems.join("; ")}`);
     cards = found.cards;
-    text = [text.trim(), ...cards.map((c) => c.text)].filter(Boolean).join("\n\n");
+    text = [text.trim(), ...cards.filter((c) => !text.includes(c.text)).map((c) => c.text)].filter(Boolean).join("\n\n");
   }
   text = whatsappMarkup(hideText(text, p.hidePattern));
   const hours = Math.max(0, toNumber(p.skipIfSentHours ?? 0, "Don't repeat within"));

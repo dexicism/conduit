@@ -353,6 +353,40 @@ describe("follow-ups", () => {
     await expect(update([{ key: "Status", value: "Lost" }], "BA-0002")).rejects.toThrow('needs a Lost Reason too');
   });
 
+  it("turns card markers into full cards, once per lead, with every detail and even spacing", async () => {
+    const { sheets, sent, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Phone No.", "E-mail", "Enquiry Type", "Source", "Status", "Assigned To", "Next Follow-up", "Last Contacted", "Notes", "Added On", "Added By"],
+      ["BA-0001", "Mohan", "9800000101", "mohan@example.com", "AIS", "Central Park Stall", "Contacted", "Ravi", "28-11-26", "25-11-26", "first call | catalogue sent | price talk | wants a site visit", "20-11-26", "Anil"],
+      ["BA-0002", "Kiran", "9800000102", "", "Kent", "", "New", "", "", "", "", "", ""],
+    ];
+    const mohan = [
+      "*Mohan* · 📞 9800000101",
+      "🏷 AIS · Contacted · 👤 Ravi",
+      "📅 Next follow-up: 28-11-26 (Sat), in 2 days",
+      "🕑 Last contacted: 25-11-26",
+      "📝 wants a site visit",
+      "📝 Earlier: price talk",
+      "📝 Earlier: catalogue sent (+1 older in the sheet)",
+      "🗂 Source: Central Park Stall · added 20-11-26 by Anil",
+      "✉️ mohan@example.com",
+    ].join("\n");
+    const wa = { credential: "w", cardsCredential: "g", cardsSpreadsheetId: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", cardsSheet: "Enquiries", timezone: "Asia/Kolkata", hidePattern: "\\(?\\[?BA-\\d{4}\\]?\\)?" };
+    await step("app.whatsappWeb.send", {
+      ...wa,
+      to: "+91 98000 00001",
+      text: "*Ravi*, two leads need you today.\n1. Mohan wants a site visit.\n[[card BA-0001]]\n2. Kiran is new.   \n[[card BA-0002]]\n\n\n\nMohan again: [[card BA-0001]] and someone unknown [[card BA-9999]]\nThanks!",
+    });
+    const kiran = "*Kiran* · 📞 9800000102\n🏷 Kent · New · 👤 not assigned\n📅 Next follow-up: not set\n🕑 Last contacted: not recorded";
+    expect(sent.at(-1)!.text).toBe(`*Ravi*, two leads need you today.\n1. Mohan wants a site visit.\n\n${mohan}\n\n2. Kiran is new.\n\n${kiran}\n\nMohan again:  and someone unknown\nThanks!`);
+    // A numbered list: the number starts each card, and a point after | becomes its last line.
+    await step("app.whatsappWeb.send", { ...wa, to: "+91 98000 00001", text: "*Ravi*, your list for today:\n1. [[card BA-0001 | Wants a site visit, please fix a day]]\n2. [[card Kiran]]\nThank you!" });
+    expect(sent.at(-1)!.text).toBe(`*Ravi*, your list for today:\n\n1. ${mohan}\n👉 Wants a site visit, please fix a day\n\n2. ${kiran}\n\nThank you!`);
+    // In a tracked question too; a lead given in leads as well isn't added a second time.
+    await step("app.followups.ask", { whatsapp: "w", person: "Ravi", phonesFrom: "Team", about: "Mohan", question: "Ravi, did the visit happen?\n[[card BA-0001]]", leads: "BA-0001", timezone: "Asia/Kolkata" });
+    expect(sent.at(-1)!.text).toBe(`Ravi, did the visit happen?\n\n${mohan}`);
+  });
+
   it("adds tidy lead cards to messages and questions, and won't send the same details twice", async () => {
     const { sheets, sent, step, services } = setup();
     sheets.tabs.Enquiries = [
