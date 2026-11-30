@@ -238,6 +238,15 @@ const appendField = (): ParamField => ({
   description: "For these columns the new text goes after what's already there, joined with ' | ', so old notes are never lost.",
 });
 
+/** Each new note dated and signed ("01-12-26 Ravi: ..."), so the Notes cell is a history. */
+const stampField = (): ParamField => ({
+  kind: "boolean",
+  name: "stampAppends",
+  label: "Date and sign new notes",
+  default: false,
+  description: "Puts the date and who (from Changed by) before each note added to an 'Add to' column, e.g. '01-12-26 Ravi: called, wants a visit'.",
+});
+
 /** Rules a row must keep, e.g. a lead marked Lost needs a Lost Reason. */
 const requireField = (): ParamField => ({
   kind: "string",
@@ -260,6 +269,42 @@ const activityFields = (): ParamField[] => [
   },
   { kind: "string", name: "activityBy", label: "Changed by", placeholder: "${['who']['person']['name']}" },
 ];
+
+export const sheetsExportPdf: NodeDefinition = {
+  ...action,
+  type: "app.sheets.exportPdf",
+  name: "Google Sheets: tab as PDF",
+  description: "Makes a PDF of a tab the way Google prints it (a dashboard, a report), to send as a file.",
+  icon: "Sheet",
+  app: "google",
+  keywords: ["google", "sheets", "pdf", "export", "report", "dashboard"],
+  fields: [
+    ...sheetFields(),
+    { kind: "string", name: "range", label: "Cells", expression: false, placeholder: "A1:M71 (empty: the whole tab)" },
+    { kind: "select", name: "orientation", label: "Page", default: "landscape", options: [{ value: "landscape", label: "Landscape" }, { value: "portrait", label: "Portrait" }] },
+    { kind: "string", name: "fileName", label: "File name", placeholder: "Dashboard.pdf" },
+  ],
+  outputSample: { fileName: "Dashboard.pdf", mimetype: "application/pdf", base64: "JVBERi0…", bytes: 24705 },
+};
+
+export const sheetsTrackChanges: NodeDefinition = {
+  ...action,
+  type: "app.sheets.trackChanges",
+  name: "Google Sheets: log changes typed in a tab",
+  description: "Each run, writes to the activity log what was changed straight in the tab since the last run (not through the bot), row by row by a key column. Keeps a hidden copy of the tab to compare with.",
+  icon: "Sheet",
+  app: "google",
+  keywords: ["google", "sheets", "history", "changes", "audit", "log"],
+  fields: [
+    ...sheetFields(),
+    { kind: "string", name: "keyColumn", label: "Key column", expression: false, placeholder: "Lead ID" },
+    { kind: "string", name: "ignoreColumns", label: "Skip columns", expression: false, placeholder: "Follow-up Due, Category" },
+    { kind: "string", name: "activitySheet", label: "Activity log tab", expression: false, placeholder: "Activity" },
+    { kind: "string", name: "copySheet", label: "Hidden copy tab", expression: false, placeholder: "Enquiries (last seen)" },
+    { kind: "string", name: "who", label: "Logged as", placeholder: "Typed in the sheet" },
+  ],
+  outputSample: { changes: 2, rows: 162, since: "01-12-26 10:50" },
+};
 
 export const sheetsText: NodeDefinition = {
   ...action,
@@ -537,6 +582,7 @@ export const tasksDue: NodeDefinition = {
       default: false,
       description: "An empty one is shown as '(empty)', so an AI step can't miss a missing amount or date. Off: empty ones are left out to keep lines short.",
     },
+    { kind: "string", name: "onlyEmptyColumns", label: "Only rows where these are empty", expression: false, placeholder: "Last Contacted", description: "Comma separated, e.g. Last Contacted: only leads nobody has called yet." },
     { kind: "string", name: "dueColumn", label: "Due date column", expression: false, placeholder: "Found automatically (Due, Next Follow-up…)" },
     { kind: "string", name: "nameColumn", label: "Name column", expression: false, placeholder: "Found automatically (Customer, Owner Name…)" },
     { kind: "string", name: "taskColumn", label: "Task column", expression: false, placeholder: "Found automatically (Task…); can be empty for a leads list" },
@@ -735,6 +781,7 @@ export const sheetsUpdate: NodeDefinition = {
       ],
     },
     appendField(),
+    stampField(),
     requireField(),
     ...idFields(),
     ...activityFields(),
@@ -1021,6 +1068,7 @@ export const sheetsUpdateMany: NodeDefinition = {
       description: "One line per row: the key, then Column = value pairs separated by |.",
     },
     appendField(),
+    stampField(),
     requireField(),
     ...activityFields(),
   ],
@@ -1092,6 +1140,8 @@ export const APP_ACTION_DEFINITIONS: readonly NodeDefinition[] = [
   tasksAdd,
   tasksDue,
   sheetsText,
+  sheetsExportPdf,
+  sheetsTrackChanges,
   followupsAsk,
   followupsRemind,
   followupsAnswered,

@@ -254,17 +254,25 @@ export function asTyped(v: string | null): string | null {
 /**
  * "Add to" columns (e.g. Notes): the new text goes after what's there, joined with " | ",
  * so a short update can never wipe the old notes. Text that's already there isn't added twice.
- * Returns null when nothing would change.
+ * Returns null when nothing would change. A stamp ("01-12-26 Ravi: ") goes before the new part only,
+ * so each note says when and who; whether it's already there is checked without the stamp.
  */
-function appendTo(existing: string, added: string): string | null {
+function appendTo(existing: string, added: string, stamp = ""): string | null {
   const old = existing.trim();
   const add = added.trim();
   if (!add) return null;
-  if (!old) return add;
+  if (!old) return `${stamp}${add}`;
   if (old.includes(add)) return null;
   // Given the whole thing (old + new) anyway: keep it as given.
   if (add.startsWith(old)) return add;
-  return `${old} | ${add}`;
+  return `${old} | ${stamp}${add}`;
+}
+
+/** "01-12-26 Ravi: " before each new note, when the step asks for it (the date, and who from Changed by). */
+function noteStamp(p: Json, services: EngineServices): string {
+  if (!(p.stampAppends === true || toText(p.stampAppends) === "true")) return "";
+  const who = toText(p.activityBy).trim();
+  return `${localStamp(services.now()).slice(0, 8)}${who ? ` ${who}` : ""}: `;
 }
 
 /**
@@ -404,11 +412,14 @@ const sheetsAppend: AppAction = async (p, services) => {
   // Columns we don't fill stay untouched (null), so formulas in them keep working.
   const row: Array<string | null> = header.map(() => null);
   const values: Json = {};
+  const stamped = appendColumnSet(p, header);
   for (const c of pairs) {
     const key = toText(c.key).trim();
     const col = header.findIndex((h) => h.toLowerCase() === key.toLowerCase());
     if (col < 0) throw new StepError(`No column named "${key}". The sheet has: ${header.filter(Boolean).join(", ")}`);
     row[col] = toText(c.value);
+    // A new row's first note is dated too ("01-12-26 Ravi: …"), like notes added later.
+    if (stamped.has(col) && row[col]!.trim()) row[col] = `${noteStamp(p, services)}${row[col]!.trim()}`;
     values[header[col]!] = row[col];
   }
   const broken = brokenRule(requireRules(p, header), header, row, row.map((v, c) => (v === null ? -1 : c)).filter((c) => c >= 0));
@@ -494,7 +505,7 @@ const sheetsUpdateMany: AppAction = async (p, services) => {
     for (let k = changes.length - 1; k >= 0; k--) {
       const ch = changes[k]!;
       if (!appendCols.has(ch.col)) continue;
-      const merged = appendTo(cells[ch.col] ?? "", ch.value);
+      const merged = appendTo(cells[ch.col] ?? "", ch.value, noteStamp(p, services));
       if (merged === null) changes.splice(k, 1);
       else ch.value = merged;
     }
@@ -887,7 +898,7 @@ const sheetsUpdate: AppAction = async (p, services) => {
   for (let k = changes.length - 1; k >= 0; k--) {
     const c = changes[k]!;
     if (!appendCols.has(c.col)) continue;
-    const merged = appendTo(before[c.col] ?? "", c.value);
+    const merged = appendTo(before[c.col] ?? "", c.value, noteStamp(p, services));
     if (merged === null) changes.splice(k, 1);
     else c.value = merged;
   }
@@ -1354,6 +1365,12 @@ const tasksDue: AppAction = async (p, services) => {
     .map((n) => ({ name: header[columnIndex(header, n)]!, c: columnIndex(header, n) }));
   // Shown as "(empty)" instead of left out, so an AI step reading the list can't miss a missing amount or date.
   const showEmpty = p.showEmptyColumns === true || toText(p.showEmptyColumns) === "true";
+  // Only rows where these columns are empty, e.g. Last Contacted: leads nobody has called yet.
+  const mustBeEmpty = toText(p.onlyEmptyColumns)
+    .split(",")
+    .map((n) => n.trim())
+    .filter(Boolean)
+    .map((n) => columnIndex(header, n));
   const tasks = rows
     .map((r, i) => {
       const due = dueDay(cell(r, col.due));
@@ -1383,6 +1400,7 @@ const tasksDue: AppAction = async (p, services) => {
     })
     .filter((t) => t.what && !closed.has(t.status.toLowerCase()))
     .filter((t) => !only.size || only.has(t.status.toLowerCase()))
+    .filter((t) => mustBeEmpty.every((c) => !cell(rows[t.row - 2] ?? [], c)))
     .filter((t) => !who || norm(t.assignedTo ?? "") === who)
     .filter((t) => {
       if (which === "open") return true;
@@ -2133,6 +2151,135 @@ const whatsappWebSend: AppAction = async (p, services) => {
   return cards.length ? { ...r, leadsSent: cards.map((c) => c.name) } : r;
 };
 
+/** "A1:M71" as the export's zero-based start and end (end not included). */
+function exportBounds(range: string): string {
+  const m = /^([A-Z]+)(\d+):([A-Z]+)(\d+)$/i.exec(range.trim());
+  if (!m) return "";
+  const col = (s: string) => [...s.toUpperCase()].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0);
+  return `&r1=${Number(m[2]) - 1}&r2=${Number(m[4])}&c1=${col(m[1]!) - 1}&c2=${col(m[3]!)}`;
+}
+
+/** A tab as a PDF, laid out the way Google prints it (a dashboard to send as a file). */
+const sheetsExportPdf: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const id = spreadsheetIdOf(p.spreadsheetId);
+  const tab = toText(p.sheet).trim();
+  if (!tab) throw new StepError("Which tab?");
+  const auth = { authorization: `Bearer ${accessToken}` };
+  const meta = await callJson(services, { method: "GET", url: `https://sheets.googleapis.com/v4/spreadsheets/${id}?fields=sheets.properties(sheetId,title)`, headers: auth });
+  if (meta.status >= 400) throw googleError(meta, "Google Sheets");
+  const found = ((meta.body as { sheets?: Array<{ properties: { sheetId: number; title: string } }> }).sheets ?? []).find((s) => s.properties.title.trim().toLowerCase() === tab.toLowerCase());
+  if (!found) throw new StepError(`No tab named "${tab}"`);
+  const portrait = toText(p.orientation) === "portrait";
+  const url = `https://docs.google.com/spreadsheets/d/${id}/export?format=pdf&gid=${found.properties.sheetId}&size=A4&portrait=${portrait}&fitw=true&gridlines=false&printtitle=false&sheetnames=false&pagenum=UNDEFINED${exportBounds(toText(p.range))}`;
+  const res = await services.http({ method: "GET", url: integrations(services).apiUrl(url), headers: { ...auth, accept: "application/pdf" }, timeoutMs: 60_000, binary: true });
+  if (res.status >= 400) throw googleError(res, "Google Sheets");
+  const base64 = toText(res.body);
+  const fileName = toText(p.fileName).trim() || `${found.properties.title}.pdf`;
+  return { fileName: /\.pdf$/i.test(fileName) ? fileName : `${fileName}.pdf`, mimetype: "application/pdf", base64, bytes: Math.floor((base64.length * 3) / 4) };
+};
+
+/** "30-11-26 21:05" as "2611302105", so log times compare as text. */
+function stampKey(when: string): string {
+  const m = /^(\d\d)-(\d\d)-(\d\d) (\d\d):(\d\d)/.exec(when.trim());
+  return m ? `${m[3]}${m[2]}${m[1]}${m[4]}${m[5]}` : "";
+}
+
+/**
+ * Changes typed straight into a tab (not through the bot) go to the activity log too, so a lead's history
+ * is complete. Each run compares the tab with the copy kept (in a hidden tab) at the last run, row by row
+ * by a key column (Lead ID); columns that work themselves out are skipped, and so is any column of a row
+ * the log already has a change for since then (the bot's own edits). The first run only keeps the copy.
+ */
+const sheetsTrackChanges: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const id = spreadsheetIdOf(p.spreadsheetId);
+  const tab = toText(p.sheet).trim();
+  const copyTab = toText(p.copySheet).trim() || `${tab} (last seen)`;
+  const logTab = toText(p.activitySheet).trim();
+  if (!tab || !logTab) throw new StepError("Pick the tab to watch and the activity log tab");
+  const auth = { authorization: `Bearer ${accessToken}` };
+  const { header, rows } = await readTableUncached(services, accessToken, id, tab, 20_000);
+  const keyCol = columnIndex(header, toText(p.keyColumn).trim() || header[0]!);
+  const ignore = new Set(toText(p.ignoreColumns).split(",").map((n) => n.trim().toLowerCase()).filter(Boolean));
+  const now = localStamp(services.now());
+
+  // The copy from the last run: row 1 "Seen at | <time>", row 2 the header, then the rows.
+  const got = await callJson(services, { method: "GET", url: sheetsUrl(id, sheetRange(copyTab, "A1:ZZ20000")), headers: auth });
+  if (got.status === 400 && /Unable to parse range/i.test(JSON.stringify(got.body))) {
+    const add = await callJson(services, { method: "POST", url: `https://sheets.googleapis.com/v4/spreadsheets/${id}:batchUpdate`, headers: auth, body: { requests: [{ addSheet: { properties: { title: copyTab, hidden: true } } }] } });
+    if (add.status >= 400) throw googleError(add, "Google Sheets");
+  } else if (got.status >= 400) throw googleError(got, "Google Sheets");
+  const copy = ((got.body as { values?: unknown[][] })?.values ?? []).map((r) => r.map((v) => toText(v)));
+  const saveCopy = async () => {
+    const clear = await callJson(services, { method: "POST", url: sheetsUrl(id, sheetRange(copyTab, "A1:ZZ20000"), ":clear"), headers: auth, body: {} });
+    if (clear.status >= 400) throw googleError(clear, "Google Sheets");
+    const put = await callJson(services, { method: "PUT", url: sheetsUrl(id, sheetRange(copyTab, "A1"), "?valueInputOption=RAW"), headers: auth, body: { values: [["Seen at", now], header, ...rows] } });
+    if (put.status >= 400) throw googleError(put, "Google Sheets");
+  };
+  if (copy.length < 2 || copy[0]![0] !== "Seen at") {
+    await saveCopy();
+    return { started: true, rows: rows.length, changes: 0 };
+  }
+  const since = stampKey(copy[0]![1] ?? "");
+  const oldHeader = copy[1]!;
+  const oldKey = oldHeader.findIndex((h) => h.trim().toLowerCase() === header[keyCol]!.trim().toLowerCase());
+  const before = new Map<string, { cells: string[]; row: number }>();
+  copy.slice(2).forEach((cells, i) => {
+    const k = (cells[oldKey] ?? "").trim();
+    if (k) before.set(k, { cells, row: i + 2 });
+  });
+
+  // What the log already has since the last run: "row|column" (and "row|*" for a row the bot added).
+  const logged = new Set<string>();
+  const log = await readTableUncached(services, accessToken, id, logTab, 20_000);
+  const lc = (n: string) => log.header.findIndex((h) => h.trim().toLowerCase() === n);
+  for (const r of log.rows) {
+    if (stampKey(r[lc("when")] ?? "") < since || norm(r[lc("tab")] ?? "") !== norm(tab)) continue;
+    const row = (r[lc("row")] ?? "").trim();
+    for (const part of (r[lc("change")] ?? "").split(/;\s+(?=[^;:]{1,40}:)/)) {
+      const name = part.split(":")[0]!.trim().toLowerCase();
+      logged.add(`${row}|${name === "added" ? "*" : name}`);
+    }
+  }
+
+  const nameCol = header.findIndex((h) => /^(owner name|name|customer name|client name)$/i.test(h.trim()));
+  const entries: ActivityEntry[] = [];
+  const seen = new Set<string>();
+  rows.forEach((cells, i) => {
+    const row = i + 2;
+    const k = (cells[keyCol] ?? "").trim();
+    if (!k) return;
+    seen.add(k);
+    const name = nameCol >= 0 ? (cells[nameCol] ?? "").trim() : k;
+    const old = before.get(k);
+    if (!old) {
+      if (logged.has(`${row}|*`)) return;
+      const filled = header.map((h, c) => (ignore.has(h.trim().toLowerCase()) || !(cells[c] ?? "").trim() ? "" : `${h}=${cells[c]}`)).filter(Boolean);
+      entries.push({ row, name, change: `Added in the sheet: ${filled.join("; ")}` });
+      return;
+    }
+    const diffs: string[] = [];
+    header.forEach((h, c) => {
+      const lower = h.trim().toLowerCase();
+      if (!lower || ignore.has(lower) || logged.has(`${row}|${lower}`)) return;
+      const oc = oldHeader.findIndex((x) => x.trim().toLowerCase() === lower);
+      const was = oc >= 0 ? (old.cells[oc] ?? "").trim() : "";
+      const is = (cells[c] ?? "").trim();
+      if (was !== is) diffs.push(`${h}: ${was || "(empty)"} -> ${is || "(empty)"}`);
+    });
+    if (diffs.length) entries.push({ row, name, change: diffs.join("; ") });
+  });
+  for (const [k, old] of before) {
+    if (seen.has(k)) continue;
+    const name = nameCol >= 0 ? (old.cells[oldHeader.findIndex((h) => h.trim().toLowerCase() === header[nameCol]!.trim().toLowerCase())] ?? "").trim() : k;
+    entries.push({ row: old.row, name, change: `Removed from the sheet (${header[keyCol]} ${k})` });
+  }
+  await logActivity(services, accessToken, id, { ...p, sheet: tab, activityBy: toText(p.who).trim() || "Typed in the sheet" }, entries);
+  await saveCopy();
+  return { changes: entries.length, rows: rows.length, since: copy[0]![1] ?? "" };
+};
+
 export const APP_ACTIONS: Record<string, AppAction> = {
   ...MORE_APP_ACTIONS,
   ...WHATSAPP_WEB_ACTIONS,
@@ -2148,6 +2295,8 @@ export const APP_ACTIONS: Record<string, AppAction> = {
   "app.gmail.send": gmailSend,
   "app.sheets.append": sheetsAppend,
   "app.sheets.text": sheetsText,
+  "app.sheets.exportPdf": sheetsExportPdf,
+  "app.sheets.trackChanges": sheetsTrackChanges,
   "app.followups.ask": followupAsk,
   "app.followups.remind": followupRemind,
   "app.followups.answered": followupAnswered,
