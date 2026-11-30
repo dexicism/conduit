@@ -287,6 +287,16 @@ export const sheetsText: NodeDefinition = {
   outputSample: { text: "Bot Rules:\n- Quotations go out within 2 days of a site visit\n- No customer messages after 8 pm", lines: 2, missing: false },
 };
 
+/** People who don't get tracked questions or reminders (e.g. senior partners who don't use the bot). */
+const quietField = (): ParamField => ({
+  kind: "string",
+  name: "quietPeople",
+  label: "Never chase these people",
+  expression: false,
+  placeholder: "Kiran Sir, Vikas Sir",
+  description: "Names (as in the team tab), comma separated. They aren't sent tracked questions; ones already waiting are closed as No reply without a reminder (action closed_quietly).",
+});
+
 const followupBase = (): ParamField[] => [
   ...sheetFields().map((f): ParamField => (f.name === "sheet" && f.kind === "string" ? { ...f, default: "Follow-ups" } : f)),
 ];
@@ -311,6 +321,7 @@ export const followupsAsk: NodeDefinition = {
     { kind: "string", name: "question", label: "Question", required: true, multiline: true, aiFill: true },
     ...leadCardFields(),
     hideField(),
+    quietField(),
     { kind: "number", name: "waitMinutes", label: "Remind after (minutes)", default: 60, min: 5, max: 10080 },
     { kind: "string", name: "label", label: "Shown in memory as", default: "Checker asked", expression: false },
   ],
@@ -333,6 +344,7 @@ export const followupsRemind: NodeDefinition = {
     { kind: "number", name: "waitMinutes", label: "Minutes between reminders", default: 60, min: 5, max: 10080 },
     { kind: "string", name: "reminderPrefix", label: "Reminder starts with", default: "Reminder:", expression: false },
     hideField(),
+    quietField(),
     { kind: "string", name: "label", label: "Shown in memory as", default: "Checker reminded", expression: false },
   ],
   outputSample: { action: "reminded", id: "F7", person: "Ravi", phone: "+91 98000 00001", about: "Mohan", question: "Is the quotation for Mohan ready?", askedAt: "26-11-26 14:05", reminders: 1, row: 8 },

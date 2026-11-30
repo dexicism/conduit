@@ -1675,6 +1675,11 @@ async function setCells(services: EngineServices, token: string | undefined, id:
   if (res.status >= 400) throw googleError(res, "Google Sheets");
 }
 
+/** "Kiran Sir, Vikas Sir": people who aren't sent tracked questions or reminders. */
+function quietSet(v: unknown): Set<string> {
+  return new Set(toText(v).split(/[,\n]/).map((x) => norm(x)).filter(Boolean));
+}
+
 /** Ask someone a question on WhatsApp and keep track of it until they answer. */
 const followupAsk: AppAction = async (p, services) => {
   const { accessToken } = await account(p, "google", services);
@@ -1685,6 +1690,13 @@ const followupAsk: AppAction = async (p, services) => {
   const about = toText(p.about).trim();
   let question = toText(p.question).trim();
   if (!question) throw new StepError("The question is empty");
+  if (person && quietSet(p.quietPeople).has(norm(person))) {
+    return {
+      status: "not_asked",
+      person,
+      note: `${person} doesn't get tracked questions or reminders. Put this in the report for the owner instead; if the owner asked for it, send it once as a normal message.`,
+    };
+  }
   const wanted = leadList(p.leads);
   if (wanted.length) {
     const found = await leadCards({ credential: p.credential, spreadsheetId: p.spreadsheetId, sheet: toText(p.leadsSheet).trim() || "Enquiries", timezone: p.timezone }, services, wanted);
@@ -1725,6 +1737,7 @@ const followupRemind: AppAction = async (p, services) => {
   const { header, rows } = await readTable(services, accessToken, id, p.sheet);
   const col = followupColumns(header);
   const max = Math.max(0, Math.floor(toNumber(p.maxReminders ?? 2, "Reminders")));
+  const quiet = quietSet(p.quietPeople);
   const waitMin = Math.max(5, toNumber(p.waitMinutes ?? 60, "Wait"));
   const now = services.now();
   const out: Json[] = [];
@@ -1736,6 +1749,12 @@ const followupRemind: AppAction = async (p, services) => {
     if (next !== null && next > now.getTime()) continue;
     const done = Number(cell(col.Reminders)) || 0;
     const info = { id: cell(col.ID), person: cell(col.Person), phone: cell(col.Phone), about: cell(col.About), question: cell(col.Question), askedAt: cell(col["Asked At"]), reminders: done, row: i + 2 };
+    // People who don't get reminders: closed quietly once the wait is over (the reports still show it).
+    if (quiet.has(norm(info.person))) {
+      await setCells(services, accessToken, id, p.sheet, i + 2, [[col.Status, "No reply"]]);
+      out.push({ action: "closed_quietly", ...info });
+      continue;
+    }
     if (done < max) {
       try {
         await sendAndRemember(services, toText(p.whatsapp), info.phone, hideText(`${toText(p.reminderPrefix).trim() || "Reminder:"} ${info.question}`, p.hidePattern), toText(p.label).trim() || "Follow-up reminder");

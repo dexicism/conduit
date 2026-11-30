@@ -162,11 +162,20 @@ describe("follow-ups", () => {
     expect(sheets.tabs["Follow-ups"]![1]![6]).toBe("No reply");
     expect(sent).toHaveLength(3);
 
+    // People who aren't chased: not asked, and a question already waiting is closed without a reminder.
+    expect((await step("app.followups.ask", { ...ask, about: "Anil", question: "Any news on Anil?", quietPeople: "Anil, ravi" }))[0]).toMatchObject({ status: "not_asked", person: "Ravi" });
+    await step("app.followups.ask", { ...ask, about: "Vikas", question: "Any news on Vikas?" });
+    later(61);
+    const before = sent.length;
+    expect((await step("app.followups.remind", { ...remind, quietPeople: "Ravi" }))[0]).toMatchObject({ action: "closed_quietly", person: "Ravi", about: "Vikas" });
+    expect(sent).toHaveLength(before);
+    expect(sheets.tabs["Follow-ups"]!.at(-1)![6]).toBe("No reply");
+
     // A new question, answered when Ravi writes in.
     await step("app.followups.ask", { ...ask, about: "Kiran", question: "When is the site visit at Kiran's?" });
     const marked = await step("app.followups.answered", { sheet: "Follow-ups", phone: "919800000001", answer: "Tomorrow 11 am" });
     expect(marked).toEqual([{ marked: 1, about: ["Kiran"] }]);
-    expect(sheets.tabs["Follow-ups"]![2]!.slice(6, 7).concat(sheets.tabs["Follow-ups"]![2]![9]!)).toEqual(["Answered", "Tomorrow 11 am"]);
+    expect(sheets.tabs["Follow-ups"]!.at(-1)!.slice(6, 7).concat(sheets.tabs["Follow-ups"]!.at(-1)![9]!)).toEqual(["Answered", "Tomorrow 11 am"]);
     // Someone with nothing waiting, or no tab: nothing happens.
     expect(await step("app.followups.answered", { sheet: "Follow-ups", phone: "919800000009", answer: "hi" })).toEqual([{ marked: 0, about: [] }]);
     expect(await step("app.followups.answered", { sheet: "Nope", phone: "919800000009", answer: "hi" })).toEqual([{ marked: 0, about: [] }]);
