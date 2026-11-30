@@ -270,6 +270,7 @@ function appendTo(existing: string, added: string): string | null {
 /**
  * Rules like "Status = Lost, Not Interested -> Lost Reason" (one per line): a row can't be
  * saved in that state while the other column is empty, e.g. a lost lead needs its reason.
+ * Several columns after the arrow ("-> Quote Amount, Quote Date") must all be filled.
  */
 function requireRules(p: Json, header: string[]) {
   return toText(p.requireWhen)
@@ -279,17 +280,26 @@ function requireRules(p: Json, header: string[]) {
     .map((l) => {
       const m = /^(.+?)=(.+?)->(.+)$/.exec(l);
       if (!m) throw new StepError(`"${l}" isn't a rule like: Status = Lost -> Lost Reason`);
-      return { col: columnIndex(header, m[1]!), values: m[2]!.split(/[,|]/).map((v) => norm(v)).filter(Boolean), need: columnIndex(header, m[3]!) };
+      const need = m[3]!
+        .split(",")
+        .map((n) => n.trim())
+        .filter(Boolean)
+        .map((n) => columnIndex(header, n));
+      return { col: columnIndex(header, m[1]!), values: m[2]!.split(/[,|]/).map((v) => norm(v)).filter(Boolean), need };
     });
 }
 
-/** The rule a row would break once changed (only rules the change touches count), as a sentence; null when fine. */
+/** The rule a row would break once changed (only rules the change touches count), as a sentence naming everything missing; null when fine. */
 function brokenRule(rules: ReturnType<typeof requireRules>, header: string[], after: Array<string | null>, touched: Iterable<number>): string | null {
   const t = new Set(touched);
   for (const r of rules) {
-    if (!t.has(r.col) && !t.has(r.need)) continue;
+    if (!t.has(r.col) && !r.need.some((c) => t.has(c))) continue;
     const v = (after[r.col] ?? "").trim();
-    if (r.values.includes(norm(v)) && !(after[r.need] ?? "").trim()) return `${header[r.col]} "${v}" needs a ${header[r.need]} too. Ask for it, then save both together`;
+    if (!r.values.includes(norm(v))) continue;
+    const missing = r.need.filter((c) => !(after[c] ?? "").trim()).map((c) => `a ${header[c]}`);
+    if (!missing.length) continue;
+    if (missing.length === 1) return `${header[r.col]} "${v}" needs ${missing[0]} too. Ask for it, then save both together`;
+    return `${header[r.col]} "${v}" needs ${missing.slice(0, -1).join(", ")} and ${missing.at(-1)} too. Ask for them, then save everything together`;
   }
   return null;
 }
@@ -984,6 +994,19 @@ function whenLine(value: string, today: string): string {
 }
 
 /**
+ * How far a plain date is from today: "35 days ago", "yesterday", "today", "in 3 days".
+ * Only a bare date (DD-MM-YY or YYYY-MM-DD) counts: "01-12-26 11:00" or "Friday 04-12-26" give null.
+ */
+export function dateAge(value: string, today: string): string | null {
+  const s = value.trim();
+  if (!/^(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4})$/.test(s)) return null;
+  const d = dueDay(s);
+  if (!d) return null;
+  const n = dayDiff(today, d);
+  return n === 0 ? "today" : n === 1 ? "yesterday" : n === -1 ? "tomorrow" : n > 1 ? `${n} days ago` : `in ${-n} days`;
+}
+
+/**
  * One person as a short WhatsApp block, laid out the same way everywhere. Leads (Enquiries):
  * name and phone; type, status and who has it; next follow-up, last contacted; newest notes;
  * place, meeting, quote, lost reason, referrer. Scanning contacts and architects get their own
@@ -1055,7 +1078,10 @@ export function leadCardText(header: string[], cells: string[], today: string): 
   lines.push(...noteLines(get("notes", "note", "remarks", "remark", "comments")));
   add("📍", latestPart(get("location / address", "location", "address"), 120));
   add("🗓", get("meeting / visit") && `Meeting / visit: ${get("meeting / visit")}`);
-  const quote = [rupees(get("quote amount")), get("quote date"), get("quote code")].filter(Boolean);
+  // An open lead's quote shows how old it is ("21-11-26 (9 days ago)"), so a stale quote stands out.
+  const quoteDate = get("quote date");
+  const quoteAge = !closed && quoteDate ? dateAge(quoteDate, today) : null;
+  const quote = [rupees(get("quote amount")), quoteAge ? `${quoteDate} (${quoteAge})` : quoteDate, get("quote code")].filter(Boolean);
   if (quote.length) add("💰", `Quote: ${quote.join(" · ")}`);
   if (get("lost reason") || /^(lost|not interested)$/i.test(status)) add("❌", `Lost reason: ${get("lost reason") || "not recorded"}`);
   add("🤝", get("referred by") && `Referred by: ${get("referred by")}`);
@@ -1273,6 +1299,8 @@ const tasksDue: AppAction = async (p, services) => {
     .map((n) => n.trim())
     .filter(Boolean)
     .map((n) => ({ name: header[columnIndex(header, n)]!, c: columnIndex(header, n) }));
+  // Shown as "(empty)" instead of left out, so an AI step reading the list can't miss a missing amount or date.
+  const showEmpty = p.showEmptyColumns === true || toText(p.showEmptyColumns) === "true";
   const tasks = rows
     .map((r, i) => {
       const due = dueDay(cell(r, col.due));
@@ -1297,7 +1325,7 @@ const tasksDue: AppAction = async (p, services) => {
         /** Days past due: 0 = due today, negative = still to come, null = no date. */
         overdueDays,
         createdBy: cell(r, col.createdBy) || null,
-        ...(extra.length ? { more: Object.fromEntries(extra.map((x) => [x.name, cell(r, x.c)]).filter(([, v]) => v)) } : {}),
+        ...(extra.length ? { more: Object.fromEntries(extra.map((x) => [x.name, cell(r, x.c) || (showEmpty ? "(empty)" : "")]).filter(([, v]) => v)) } : {}),
       };
     })
     .filter((t) => t.what && !closed.has(t.status.toLowerCase()))
@@ -1311,7 +1339,12 @@ const tasksDue: AppAction = async (p, services) => {
     })
     .sort((a, b) => (b.overdueDays ?? -9999) - (a.overdueDays ?? -9999));
 
-  const more = (t: (typeof tasks)[number]) => ("more" in t && t.more ? Object.entries(t.more).map(([k, v]) => ` · ${k}: ${v}`).join("") : "");
+  // A plain date among the extras also says how long ago it was ("Quote Date: 26-10-26 (35 days ago)"), so nobody has to work it out.
+  const aged = (v: string) => {
+    const age = dateAge(v, today);
+    return age ? `${v} (${age})` : v;
+  };
+  const more = (t: (typeof tasks)[number]) => ("more" in t && t.more ? Object.entries(t.more).map(([k, v]) => ` · ${k}: ${aged(String(v))}`).join("") : "");
   const when = (d: number | null) => (d === null ? "no due date" : d > 1 ? `${d} days overdue` : d === 1 ? "1 day overdue" : d === 0 ? "due today" : d === -1 ? "due tomorrow" : `due in ${-d} days`);
   const showIds = p.showIds !== false && toText(p.showIds) !== "false";
   const cards = toText(p.layout) === "cards";
@@ -1320,7 +1353,7 @@ const tasksDue: AppAction = async (p, services) => {
   // "cards": one small block per task, easy to read on a phone: name and phone, then when and status, then each extra on its own line.
   const cardLine = (t: (typeof tasks)[number]) => {
     const head = `*${t.task || t.customer}*${t.task && t.customer ? ` (${t.customer})` : ""}${t.customerPhone ? ` · 📞 ${t.customerPhone}` : ""}${showIds && t.id ? ` [${t.id}]` : ""}`;
-    const extras = "more" in t && t.more ? Object.entries(t.more).map(([k, v]) => `\n   ${cardIcon(k)} ${k}: ${latestPart(String(v))}`).join("") : "";
+    const extras = "more" in t && t.more ? Object.entries(t.more).map(([k, v]) => `\n   ${cardIcon(k)} ${k}: ${aged(latestPart(String(v)))}`).join("") : "";
     return `${head}\n   ⏰ ${when(t.overdueDays)}${t.status ? ` · ${t.status}` : ""}${extras}`;
   };
   // "leadCards": the same full card the team gets in every other message about a lead.

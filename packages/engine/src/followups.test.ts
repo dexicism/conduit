@@ -330,6 +330,29 @@ describe("follow-ups", () => {
     expect(sheets.tabs.Enquiries).toHaveLength(4);
   });
 
+  it("won't save a quotation without its amount and date, and names everything missing at once", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Status", "Quote Date", "Quote Amount", "Lost Reason", "Notes"],
+      ["BA-0001", "Mohan", "Contacted", "", "", "", ""],
+      ["BA-0002", "Kiran", "Quotation Sent", "", "", "", "old quote, no amount"],
+    ];
+    const rule = { requireWhen: "Status = Lost, Not Interested -> Lost Reason\nStatus = Quotation Sent, Negotiation -> Quote Amount, Quote Date" };
+    const update = (cols: Array<{ key: string; value: string }>, value = "BA-0001") =>
+      step("app.sheets.update", { sheet: "Enquiries", findBy: "value", column: "Lead ID", value, match: "equals", emptyValues: "keep", columns: cols, ...rule });
+    await expect(update([{ key: "Status", value: "Quotation Sent" }])).rejects.toThrow('Not saved: Status "Quotation Sent" needs a Quote Amount and a Quote Date too. Ask for them, then save everything together');
+    await expect(update([{ key: "Status", value: "Quotation Sent" }, { key: "Quote Date", value: "30-11-26" }])).rejects.toThrow('needs a Quote Amount too. Ask for it, then save both together');
+    expect(sheets.tabs.Enquiries![1]![2]).toBe("Contacted");
+    await update([{ key: "Status", value: "Quotation Sent" }, { key: "Quote Date", value: "30-11-26" }, { key: "Quote Amount", value: "250000" }]);
+    expect(sheets.tabs.Enquiries![1]!.slice(2, 5)).toEqual(["Quotation Sent", "30-11-26", "250000"]);
+    // An old quote missing its amount can still get a note; moving it to Negotiation needs the amount and date.
+    await update([{ key: "Notes", value: "called" }], "BA-0002");
+    expect(sheets.tabs.Enquiries![2]![6]).toBe("called");
+    await expect(update([{ key: "Status", value: "Negotiation" }], "BA-0002")).rejects.toThrow("needs a Quote Amount and a Quote Date too");
+    // Lost still needs only its reason.
+    await expect(update([{ key: "Status", value: "Lost" }], "BA-0002")).rejects.toThrow('needs a Lost Reason too');
+  });
+
   it("adds tidy lead cards to messages and questions, and won't send the same details twice", async () => {
     const { sheets, sent, step, services } = setup();
     sheets.tabs.Enquiries = [
@@ -347,7 +370,7 @@ describe("follow-ups", () => {
       "📝 wants a site visit first",
       "📝 Earlier: asked for catalogue",
       "📍 Sector 57, Gurugram",
-      "💰 Quote: Rs 1,80,000 · 21-11-26",
+      "💰 Quote: Rs 1,80,000 · 21-11-26 (5 days ago)",
     ].join("\n");
     const lost = "*Kiran Sharma* · 📞 9800000102\n🏷 Brio, Architect · Lost · 👤 not assigned\n❌ Lost reason: Price too high";
     const wa = { credential: "w", cardsCredential: "g", cardsSpreadsheetId: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", cardsSheet: "Enquiries", timezone: "Asia/Kolkata" };
@@ -422,14 +445,21 @@ describe("follow-ups", () => {
   it("lists only some statuses when asked (open quotations)", async () => {
     const { sheets, step } = setup();
     sheets.tabs.Enquiries = [
-      ["Lead ID", "Owner Name", "Assigned To", "Status", "Next Follow-up", "Quote Amount"],
-      ["BA-0001", "Mohan", "Ravi", "Quotation Sent", "", "250000"],
-      ["BA-0002", "Kiran", "Ravi", "Contacted", "", ""],
-      ["BA-0003", "Vikas", "Anil", "Negotiation", "20-11-26", "90000"],
+      ["Lead ID", "Owner Name", "Assigned To", "Status", "Next Follow-up", "Quote Amount", "Quote Date"],
+      ["BA-0001", "Mohan", "Ravi", "Quotation Sent", "", "250000", "26-10-26"],
+      ["BA-0002", "Kiran", "Ravi", "Contacted", "", "", ""],
+      ["BA-0003", "Vikas", "Anil", "Negotiation", "20-11-26", "90000", "25-11-26"],
     ];
-    const [out] = await step("app.tasks.due", { sheet: "Enquiries", which: "open", output: "summary", timezone: "Asia/Kolkata", onlyStatuses: "Quotation Sent, Negotiation", extraColumns: "Quote Amount" });
+    const [out] = await step("app.tasks.due", { sheet: "Enquiries", which: "open", output: "summary", timezone: "Asia/Kolkata", onlyStatuses: "Quotation Sent, Negotiation", extraColumns: "Quote Amount, Quote Date" });
     expect(out!.count).toBe(2);
-    expect(out!.text).toContain("Quote Amount: 250000");
+    // A plain date says how long ago it was, so the quote's age needn't be worked out.
+    expect(out!.text).toContain("Quote Amount: 250000 · Quote Date: 26-10-26 (31 days ago)");
+    expect(out!.text).toContain("Quote Date: 25-11-26 (yesterday)");
+    // Empty columns are left out, unless asked to show them.
+    sheets.tabs.Enquiries![3]![5] = "";
+    expect((await step("app.tasks.due", { sheet: "Enquiries", which: "open", output: "summary", timezone: "Asia/Kolkata", onlyStatuses: "Quotation Sent, Negotiation", extraColumns: "Quote Amount, Quote Date" }))[0]!.text).toContain("[BA-0003] · Quote Date: 25-11-26");
+    const [shown] = await step("app.tasks.due", { sheet: "Enquiries", which: "open", output: "summary", timezone: "Asia/Kolkata", onlyStatuses: "Quotation Sent, Negotiation", extraColumns: "Quote Amount, Quote Date", showEmptyColumns: true });
+    expect(shown!.text).toContain("[BA-0003] · Quote Amount: (empty) · Quote Date: 25-11-26 (yesterday)");
     expect(out!.text).not.toContain("Kiran");
   });
 

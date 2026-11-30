@@ -245,8 +245,8 @@ const requireField = (): ParamField => ({
   label: "Required together",
   expression: false,
   multiline: true,
-  placeholder: "Status = Lost, Not Interested -> Lost Reason",
-  description: "One rule per line: when a column gets one of these values, the other column must be filled too, or nothing is saved (the message says what's missing).",
+  placeholder: "Status = Lost, Not Interested -> Lost Reason\nStatus = Quotation Sent -> Quote Amount, Quote Date",
+  description: "One rule per line: when a column gets one of these values, the columns after the arrow must be filled too, or nothing is saved (the message names everything missing).",
 });
 
 const activityFields = (): ParamField[] => [
@@ -529,6 +529,13 @@ export const tasksDue: NodeDefinition = {
       expression: false,
       placeholder: "Meeting / Visit, Last Call Result",
       description: "Columns (comma separated) shown with each task, in the list and to an AI step.",
+    },
+    {
+      kind: "boolean",
+      name: "showEmptyColumns",
+      label: "Show those columns when empty too",
+      default: false,
+      description: "An empty one is shown as '(empty)', so an AI step can't miss a missing amount or date. Off: empty ones are left out to keep lines short.",
     },
     { kind: "string", name: "dueColumn", label: "Due date column", expression: false, placeholder: "Found automatically (Due, Next Follow-up…)" },
     { kind: "string", name: "nameColumn", label: "Name column", expression: false, placeholder: "Found automatically (Customer, Owner Name…)" },
