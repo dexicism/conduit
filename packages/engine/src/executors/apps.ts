@@ -1976,6 +1976,18 @@ function sentTime(iso: string): string {
 }
 
 /**
+ * When a send was held back as already sent: "send again" only counts after that (the person
+ * who asked has been told), not as a first try. Kept for a few hours, per number and message.
+ */
+const heldBack = new Map<string, number>();
+const HELD_FOR_MS = 3 * 3_600_000;
+
+/** WhatsApp has no **bold** or # headings: *bold* it is. */
+function whatsappMarkup(text: string): string {
+  return text.replace(/\*\*([^*\n]+?)\*\*/g, "*$1*").replace(/^#{1,6}[ \t]+(.+)$/gm, "*$1*");
+}
+
+/**
  * WhatsApp send, plus: lead cards from the sheet added to the text, internal IDs taken out,
  * and (when asked) no repeats: the same text, or lead details exactly as they went before,
  * to the same person recently comes back as alreadySent instead of going out again.
@@ -1990,11 +2002,13 @@ const whatsappWebSend: AppAction = async (p, services) => {
     cards = found.cards;
     text = [text.trim(), ...cards.map((c) => c.text)].filter(Boolean).join("\n\n");
   }
-  text = hideText(text, p.hidePattern);
+  text = whatsappMarkup(hideText(text, p.hidePattern));
   const hours = Math.max(0, toNumber(p.skipIfSentHours ?? 0, "Don't repeat within"));
-  const again = /^(yes|true|1|haan|ha|han)$/i.test(toText(p.sendAgain).trim());
   const recentSent = services.integrations?.whatsappWeb?.recentSent;
   const to = toText(p.to).trim();
+  const heldKey = `${toText(p.credential)}|${to.replace(/\D/g, "").slice(-10) || to}|${cards.length ? cards.map((c) => c.name).join(",") : sameText(text).slice(0, 300)}`;
+  for (const [k, at] of heldBack) if (Date.now() - at > HELD_FOR_MS) heldBack.delete(k);
+  const again = /^(yes|true|1|haan|ha|han)$/i.test(toText(p.sendAgain).trim()) && heldBack.has(heldKey);
   // Files (a quotation PDF) always go: the outbox keeps only the text, so two files with the same caption would look alike.
   if (hours > 0 && !again && recentSent && to && text.trim() && (toText(p.fileSource) || "none") === "none") {
     const earlier = await recentSent(toText(p.credential), to, hours);
@@ -2002,6 +2016,7 @@ const whatsappWebSend: AppAction = async (p, services) => {
     const repeats = cards.map((c) => ({ c, at: earlier.find((e) => e.text.includes(c.text))?.at })).filter((x): x is { c: (typeof cards)[number]; at: string } => Boolean(x.at));
     if (same || repeats.length) {
       const all = Boolean(same) || repeats.length === cards.length;
+      heldBack.set(heldKey, Date.now());
       return {
         sent: false,
         alreadySent: true,

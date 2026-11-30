@@ -393,8 +393,8 @@ describe("follow-ups", () => {
     expect(list!.text).toBe(mohan);
 
     // Already sent: not again, unless asked; changed details count as new.
-    const outbox: Array<{ to: string; text: string; at: string }> = sent.map((m) => ({ to: m.to, text: m.text ?? "", at: "2026-11-26T07:30:00.000Z" }));
-    services.integrations!.whatsappWeb!.recentSent = async (_c: string, to: string) => outbox.filter((o) => o.to === to).map(({ text, at }) => ({ text, at }));
+    // Everything sent so far counts (read when asked, so later sends count too).
+    services.integrations!.whatsappWeb!.recentSent = async (_c: string, to: string) => sent.filter((m) => m.to === to).map((m) => ({ text: m.text ?? "", at: "2026-11-26T07:30:00.000Z" }));
     const again = { ...wa, to: "+91 98000 00001", text: "Ravi, your leads:", leads: "BA-0001, BA-0002", skipIfSentHours: 24 };
     const n = sent.length;
     const [dup] = await step("app.whatsappWeb.send", again);
@@ -403,12 +403,20 @@ describe("follow-ups", () => {
     const [part] = await step("app.whatsappWeb.send", { ...again, leads: "BA-0001, BA-0003" });
     expect(part).toMatchObject({ alreadySent: true, leadsAlreadySent: [{ name: "Mohan" }], leadsNotSentBefore: ["Kiran Verma"] });
     expect(sent.length).toBe(n);
+    // "Send again" right away, before anyone was told it already went, doesn't count.
+    const [early] = await step("app.whatsappWeb.send", { ...again, to: "+91 98000 00002", sendAgain: "yes" });
+    expect(early).toMatchObject({ leadsSent: ["Mohan", "Kiran Sharma"] });
+    const [second] = await step("app.whatsappWeb.send", { ...again, to: "+91 98000 00002", sendAgain: "yes" });
+    expect(second).toMatchObject({ alreadySent: true });
     await step("app.whatsappWeb.send", { ...again, sendAgain: "yes" });
-    expect(sent.length).toBe(n + 1);
+    expect(sent.length).toBe(n + 2);
     sheets.tabs.Enquiries![1]![8] = "asked for catalogue | wants a site visit first | site visit done";
     const [changed] = await step("app.whatsappWeb.send", { ...again, leads: "BA-0001", text: "Update:" });
     expect(changed).toMatchObject({ leadsSent: ["Mohan"] });
-    expect(sent.length).toBe(n + 2);
+    expect(sent.length).toBe(n + 3);
+    // WhatsApp markup: **bold** and # headings become *bold*.
+    await step("app.whatsappWeb.send", { ...wa, to: "+91 98000 00003", text: "# Today\nMohan is **Lost**" });
+    expect(sent.at(-1)!.text).toBe("*Today*\nMohan is *Lost*");
   });
 
   it("lists only some statuses when asked (open quotations)", async () => {
