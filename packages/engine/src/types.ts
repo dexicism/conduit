@@ -16,6 +16,8 @@ export interface HttpRequest {
   timeoutMs: number;
   /** Header names (beyond Authorization and Cookie) dropped if a redirect leaves the original origin. */
   sensitiveHeaders?: string[];
+  /** A file download: a successful response body comes back as base64 instead of text. */
+  binary?: boolean;
 }
 
 export interface HttpResponse {

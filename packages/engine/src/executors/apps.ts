@@ -708,7 +708,17 @@ const sheetsFind: AppAction = async (p, services) => {
     .split(",")
     .map((c) => c.trim().toLowerCase())
     .filter(Boolean);
-  const trim = (o: Json): Json => (only.length ? Object.fromEntries(Object.entries(o).filter(([k]) => ["found", "tab", "row"].includes(k) || only.includes(k.toLowerCase()))) : o);
+  const trim = (o: Json): Json => (only.length ? Object.fromEntries(Object.entries(o).filter(([k]) => ["found", "tab", "row", "card"].includes(k) || only.includes(k.toLowerCase()))) : o);
+  // "cards": each row also comes as a ready card (name, phone, status, dates, notes...), to show people as it is.
+  const wantCards = p.cards === true || toText(p.cards) === "true";
+  let tz = toText(p.timezone).trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+  } catch {
+    tz = "UTC";
+  }
+  const today = todayIn(services.now(), tz);
+  const card = (header: string[], cells: string[]): Json => (wantCards ? { card: leadCardText(header, cells, today) } : {});
   // Several tabs at once: "Enquiries, Architect Data". Each row says which tab it's from.
   const tabs = toText(p.sheet).split(",").map((t) => t.trim()).filter(Boolean);
   const many = tabs.length > 1;
@@ -752,7 +762,7 @@ const sheetsFind: AppAction = async (p, services) => {
         : cellMatches(cells[col] ?? "", wanted, how);
       if (!hit) continue;
       total++;
-      if (found.length < limit) found.push(trim({ found: true, ...(many ? { tab: String(tab) } : {}), ...rowObject(header, cells, i + 2) }));
+      if (found.length < limit) found.push(trim({ found: true, ...(many ? { tab: String(tab) } : {}), ...rowObject(header, cells, i + 2), ...card(header, cells) }));
     }
   }
   // The exact number of matches, so an AI doesn't have to count the list (and when there are more than shown, it says so).
@@ -776,7 +786,7 @@ const sheetsFind: AppAction = async (p, services) => {
           const cells = rows[i]!;
           if (pass === "words" ? rowHasWords(cells, wanted) : rowHasCloseWords(cells, wanted)) {
             seenRows.add(key);
-            found.push({ found: true, ...(pass === "close" ? { closeMatch: true } : {}), ...(many ? { tab: String(tab) } : {}), ...rowObject(header, cells, i + 2) });
+            found.push({ found: true, ...(pass === "close" ? { closeMatch: true } : {}), ...(many ? { tab: String(tab) } : {}), ...rowObject(header, cells, i + 2), ...card(header, cells) });
           }
         }
       }
@@ -954,54 +964,101 @@ function rupees(v: string): string {
   return /^(rs|₹)/i.test(s) ? s : `Rs ${s}`;
 }
 
+/** Notes kept as "old | older | newest": the newest in full, and the one before it (with how many more there are). */
+function noteLines(v: string): string[] {
+  const parts = v.split(/\s+\|\s+/).map((x) => x.trim()).filter(Boolean);
+  if (!parts.length) return [];
+  const cut = (x: string, n: number) => (x.length > n ? `${x.slice(0, n - 1)}…` : x);
+  const lines = [`📝 ${cut(parts.at(-1)!, 260)}`];
+  if (parts.length > 1) lines.push(`📝 Earlier: ${cut(parts.at(-2)!, 160)}${parts.length > 2 ? ` (+${parts.length - 2} older in the sheet)` : ""}`);
+  return lines;
+}
+
+/** "01-12-26 (Tue), in 2 days" / "overdue 3 days" / "not set". */
+function whenLine(value: string, today: string): string {
+  const d = dueDay(value);
+  if (!d) return value || "not set";
+  const diff = dayDiff(today, d);
+  const day = new Date(`${d}T00:00:00Z`).toLocaleDateString("en-GB", { weekday: "short", timeZone: "UTC" });
+  return `${value} (${day})${diff > 1 ? `, overdue ${diff} days` : diff === 1 ? ", overdue 1 day" : diff === 0 ? ", today" : diff === -1 ? ", tomorrow" : `, in ${-diff} days`}`;
+}
+
 /**
- * One lead as a short WhatsApp block: name and phone; type, status and who has it;
- * next follow-up (with how late), last contacted; then the newest note, place, meeting,
- * quote, lost reason and referrer when there are any. Columns are found by name.
+ * One person as a short WhatsApp block, laid out the same way everywhere. Leads (Enquiries):
+ * name and phone; type, status and who has it; next follow-up, last contacted; newest notes;
+ * place, meeting, quote, lost reason, referrer. Scanning contacts and architects get their own
+ * layout (role, site, owner, remarks, next step). Columns are found by name; empty lines are left out.
  */
 export function leadCardText(header: string[], cells: string[], today: string): string {
   const find = (...names: string[]) => header.findIndex((h) => names.includes(h.trim().toLowerCase()));
+  const has = (...names: string[]) => find(...names) >= 0;
   const get = (...names: string[]) => {
     const c = find(...names);
     return c >= 0 ? (cells[c] ?? "").trim() : "";
   };
-  const name = get("owner name", "name", "customer name", "client name", "contact name", "customer", "client") || "(no name)";
-  const phone = get("phone no.", "phone no", "phone", "phone number", "mobile", "mobile number", "owner phone", "contact number");
-  const type = get("enquiry type", "type", "role");
-  const status = get("status", "stage");
-  const who = get("assigned to");
-  const next = get("next follow-up", "next follow up", "next followup", "follow-up date");
-  const last = get("last contacted", "visited on");
-  const call = get("last call result");
-  const notes = get("notes", "note", "remarks", "remark", "comments");
-  const place = get("location / address", "location", "address", "site / project", "site");
-  const meeting = get("meeting / visit", "meeting");
-  const quote = [rupees(get("quote amount")), get("quote date"), get("quote code")].filter(Boolean);
-  const lost = get("lost reason");
-  const referred = get("referred by");
-  const closed = CLOSED_LEAD.test(status);
-  const lines = [`*${name}* · 📞 ${phone || "no number"}`];
-  const tags = [type && `🏷 ${type}`, status || "no status", find("assigned to") >= 0 ? `👤 ${who || "not assigned"}` : ""].filter(Boolean);
-  lines.push(tags.join(" · "));
-  if (!closed) {
-    const d = dueDay(next);
-    let when = next || "not set";
-    if (d) {
-      const diff = dayDiff(today, d);
-      const day = new Date(`${d}T00:00:00Z`).toLocaleDateString("en-GB", { weekday: "short", timeZone: "UTC" });
-      when = `${next} (${day})${diff > 1 ? `, overdue ${diff} days` : diff === 1 ? ", overdue 1 day" : diff === 0 ? ", today" : diff === -1 ? ", tomorrow" : `, in ${-diff} days`}`;
-    }
-    lines.push(`📅 Next follow-up: ${when}`);
+  const join = (...xs: string[]) => xs.filter(Boolean).join(" · ");
+  const lines: string[] = [];
+  const add = (icon: string, text: string) => {
+    if (text) lines.push(`${icon} ${text}`);
+  };
+
+  // RaW Scanning Data: a contact met at a site.
+  if (has("designation") && has("mobile number")) {
+    lines.push(`*${get("name") || "(no name)"}* · 📞 ${get("mobile number") || "no number"}`);
+    add("🏗", join(get("designation"), get("site stage") && `stage: ${get("site stage")}`, get("status")));
+    add("📍", join(get("site / project"), get("house number") && `House ${get("house number")}`, get("sector") && !/sector/i.test(get("address")) ? `Sector ${get("sector").replace(/^sector\s*/i, "")}` : "", latestPart(get("address"), 90)));
+    if (get("owner name") || get("owner phone")) add("👤", `Owner: ${join(get("owner name"), get("owner phone") && `📞 ${get("owner phone")}`)}`);
+    add("🏛", get("architect") && `Architect: ${get("architect")}`);
+    lines.push(...noteLines(get("remarks")));
+    add("➡️", get("next step") && `Next step: ${get("next step")}`);
+    add("🕑", join(get("visited on") && `Visited ${get("visited on")}`, get("added by") && `added by ${get("added by")}`));
+    return lines.join("\n");
   }
-  if (last) lines.push(`🕑 Last contacted: ${last}${call ? ` · ${call}` : ""}`);
-  else if (call) lines.push(`🕑 Last call: ${call}`);
-  else if (!closed && find("last contacted") >= 0) lines.push("🕑 Last contacted: not recorded");
-  if (notes) lines.push(`📝 ${latestPart(notes, 160)}`);
-  if (place) lines.push(`📍 ${latestPart(place, 120)}`);
-  if (meeting) lines.push(`🗓 Meeting / visit: ${meeting}`);
-  if (quote.length) lines.push(`💰 Quote: ${quote.join(" · ")}`);
-  if (lost || /^(lost|not interested)$/i.test(status)) lines.push(`❌ Lost reason: ${lost || "not recorded"}`);
-  if (referred) lines.push(`🤝 Referred by: ${referred}`);
+
+  // A saved quotation file (Quotations tab).
+  if (has("drive file id")) {
+    lines.push(`📄 *${get("client", "owner name") || "(no client)"}*${join(get("quote code"), get("type")) ? ` · ${join(get("quote code"), get("type"))}` : ""}`);
+    add("💰", join(rupees(get("amount")), get("quote date") && `quoted ${get("quote date")}`, get("saved on") && `saved ${get("saved on")}${get("saved by") ? ` by ${get("saved by")}` : ""}`));
+    add("📞", get("phone"));
+    add("📝", get("notes"));
+    add("🔗", get("drive link"));
+    return lines.join("\n");
+  }
+
+  // RaW Architect Data: an architect or firm.
+  if (has("architect name") || has("firm name")) {
+    const name = get("architect name") || get("firm name") || "(no name)";
+    lines.push(`*${name}*${get("firm name") && get("architect name") ? ` (${get("firm name")})` : ""} · 📞 ${get("mobile number", "mobile", "phone") || "no number"}`);
+    add("🏛", join("Architect", get("meeting status"), get("number of visit") && `${get("number of visit")} visits`));
+    if (has("next followup date", "next follow-up")) add("📅", `Next follow-up: ${whenLine(get("next followup date", "next follow-up"), today)}`);
+    lines.push(...noteLines(get("remarks")));
+    add("📍", join(get("area / city"), latestPart(get("office address"), 90)));
+    add("🏗", join(get("projects name") && `Projects: ${get("projects name")}`, get("site location") && `Site: ${get("site location")}`));
+    add("✉️", get("email id"));
+    return lines.join("\n");
+  }
+
+  // A lead (Enquiries, or any tab shaped like it).
+  const name = get("owner name", "name", "customer name", "client name", "contact name", "customer", "client") || "(no name)";
+  const phone = get("phone no.", "phone no", "phone", "phone number", "mobile", "mobile number", "contact number");
+  const status = get("status", "stage");
+  const closed = CLOSED_LEAD.test(status);
+  lines.push(`*${name}* · 📞 ${phone || "no number"}`);
+  lines.push(join(get("enquiry type", "type") && `🏷 ${get("enquiry type", "type")}`, status || "no status", has("assigned to") ? `👤 ${get("assigned to") || "not assigned"}` : ""));
+  const nextCol = find("next follow-up", "next follow up", "next followup", "follow-up date");
+  if (!closed && nextCol >= 0) add("📅", `Next follow-up: ${whenLine(get("next follow-up", "next follow up", "next followup", "follow-up date"), today)}`);
+  const last = get("last contacted");
+  const call = get("last call result");
+  if (last) add("🕑", `Last contacted: ${join(last, call)}`);
+  else if (call) add("🕑", `Last call: ${call}`);
+  else if (!closed && has("last contacted")) add("🕑", "Last contacted: not recorded");
+  lines.push(...noteLines(get("notes", "note", "remarks", "remark", "comments")));
+  add("📍", latestPart(get("location / address", "location", "address"), 120));
+  add("🗓", get("meeting / visit") && `Meeting / visit: ${get("meeting / visit")}`);
+  const quote = [rupees(get("quote amount")), get("quote date"), get("quote code")].filter(Boolean);
+  if (quote.length) add("💰", `Quote: ${quote.join(" · ")}`);
+  if (get("lost reason") || /^(lost|not interested)$/i.test(status)) add("❌", `Lost reason: ${get("lost reason") || "not recorded"}`);
+  add("🤝", get("referred by") && `Referred by: ${get("referred by")}`);
   return lines.join("\n");
 }
 
@@ -1292,7 +1349,7 @@ const tasksDue: AppAction = async (p, services) => {
   if (p.output === "summary") {
     const byPerson: Record<string, number> = {};
     for (const t of tasks) byPerson[t.assignedTo ?? "Unassigned"] = (byPerson[t.assignedTo ?? "Unassigned"] ?? 0) + 1;
-    const lines = tasks.map((t) => `• ${t.assignedTo ?? "Unassigned"}: ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}, ${when(t.overdueDays)}${t.id ? ` [${t.id}]` : ""}${more(t)}`);
+    const lines = full ? tasks.map(leadLine) : tasks.map((t) => `• ${t.assignedTo ?? "Unassigned"}: ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}, ${when(t.overdueDays)}${t.id ? ` [${t.id}]` : ""}${more(t)}`);
     return {
       today,
       count: tasks.length,
@@ -1300,7 +1357,7 @@ const tasksDue: AppAction = async (p, services) => {
       dueToday: tasks.filter((t) => t.overdueDays === 0).length,
       byPerson,
       tasks,
-      text: tasks.length ? `${tasks.length} task${tasks.length === 1 ? "" : "s"}:\n${lines.join("\n")}` : "Nothing due. All clear.",
+      text: tasks.length ? `${tasks.length} task${tasks.length === 1 ? "" : "s"}:\n${lines.join(full ? "\n\n" : "\n")}` : "Nothing due. All clear.",
     };
   }
   return tasks.length ? tasks.map((t) => ({ ...t, when: when(t.overdueDays) })) : { none: true, today };
@@ -1425,6 +1482,97 @@ const DRIVE_TYPES: Record<string, string> = {
   html: "text/html",
 };
 const GOOGLE_DOC = "application/vnd.google-apps.document";
+const DRIVE_FOLDER = "application/vnd.google-apps.folder";
+const MAX_DRIVE_FILE = 10 * 1024 * 1024;
+
+/**
+ * The folder at "Quotations/BA-0016 Mohan" (inside `base`, or My Drive), made where missing.
+ * A part that starts with an ID like BA-0072 also finds a folder that starts with that ID, so a
+ * client's folder is found again even if the name is written a bit differently.
+ */
+async function driveFolderPath(services: EngineServices, token: string | undefined, path: string, base = "root"): Promise<{ id: string; link: string }> {
+  let parent = base;
+  for (const raw of path.split("/").map((x) => x.trim()).filter(Boolean)) {
+    const name = raw.replace(/[\\'"]/g, "");
+    const q = (cond: string) => new URLSearchParams({ q: `mimeType='${DRIVE_FOLDER}' and trashed=false and '${parent}' in parents and ${cond}`, fields: "files(id,name)", pageSize: "20" });
+    const list = async (cond: string) => {
+      const res = await callJson(services, { method: "GET", url: `https://www.googleapis.com/drive/v3/files?${q(cond)}`, headers: { authorization: `Bearer ${token}` } });
+      if (res.status >= 400) throw driveFail(res);
+      return (res.body as { files?: Array<{ id: string; name: string }> }).files ?? [];
+    };
+    let hit: { id: string; name: string } | undefined = (await list(`name='${name}'`))[0];
+    const tag = /^([A-Za-z]{1,6}-\d{2,})\b/.exec(name)?.[1];
+    if (!hit && tag) hit = (await list(`name contains '${tag}'`)).find((f) => f.name.startsWith(tag));
+    if (!hit) {
+      const res = await callJson(services, {
+        method: "POST",
+        url: "https://www.googleapis.com/drive/v3/files?fields=id,name",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: { name, mimeType: DRIVE_FOLDER, parents: [parent] },
+      });
+      if (res.status >= 400) throw driveFail(res);
+      hit = res.body as { id: string; name: string };
+    }
+    parent = hit.id;
+  }
+  return { id: parent, link: `https://drive.google.com/drive/folders/${parent}` };
+}
+
+/** A file's bytes from Drive (base64), with its name and type. */
+async function driveDownload(services: EngineServices, token: string | undefined, file: unknown): Promise<{ base64: string; mimetype: string; fileName: string }> {
+  const id = driveId(file, "File");
+  const auth = { authorization: `Bearer ${token}` };
+  const meta = await callJson(services, { method: "GET", url: `https://www.googleapis.com/drive/v3/files/${id}?fields=id,name,mimeType,size`, headers: auth });
+  if (meta.status >= 400) throw driveFail(meta);
+  const m = meta.body as { name: string; mimeType: string; size?: string };
+  if (Number(m.size ?? 0) > MAX_DRIVE_FILE) throw new StepError("That file is larger than 10 MB");
+  const res = await services.http({ method: "GET", url: integrations(services).apiUrl(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`), headers: { ...auth, accept: "*/*" }, timeoutMs: 60_000, binary: true });
+  if (res.status >= 400) throw driveFail(res);
+  return { base64: toText(res.body), mimetype: m.mimeType, fileName: m.name };
+}
+
+/** Saves a file someone sent (a WhatsApp media ID) or base64 into a Drive folder path, making the folders it needs. */
+const driveSaveFile: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const name = toText(p.fileName).trim().replace(/[\\/]/g, "-");
+  if (!name) throw new StepError("Add a file name");
+  let base64: string;
+  let mimetype = toText(p.mimetype).trim();
+  if ((toText(p.fileSource) || "media") === "media") {
+    const mediaId = toText(p.mediaId).trim();
+    if (!mediaId) throw new StepError("Media ID is empty");
+    const m = await integrations(services).whatsappWeb?.readMedia(mediaId);
+    if (!m) throw new StepError("That file isn't stored anymore (files are kept for 30 days) or belongs to another workspace");
+    base64 = m.base64;
+    mimetype ||= m.mimetype;
+  } else {
+    base64 = toText(p.content).replace(/^data:[^;]+;base64,/, "").replace(/\s/g, "");
+    if (!base64 || !/^[A-Za-z0-9+/=]+$/.test(base64)) throw new StepError("The file content isn't base64");
+  }
+  mimetype ||= "application/octet-stream";
+  const size = Math.floor((base64.length * 3) / 4);
+  if (size > MAX_DRIVE_FILE) throw new StepError("Files can be at most 10 MB");
+  const folder = toText(p.folderPath).trim()
+    ? await driveFolderPath(services, accessToken, toText(p.folderPath), toText(p.folder).trim() ? driveId(p.folder, "Folder") : "root")
+    : toText(p.folder).trim()
+      ? { id: driveId(p.folder, "Folder"), link: "" }
+      : null;
+  const boundary = `conduit${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  const meta = { name, ...(folder ? { parents: [folder.id] } : {}) };
+  const body =
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n` +
+    `--${boundary}\r\nContent-Type: ${mimetype}\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64}\r\n--${boundary}--`;
+  const res = await services.http({
+    method: "POST",
+    url: integrations(services).apiUrl("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,webViewLink"),
+    headers: { authorization: `Bearer ${accessToken}`, "content-type": `multipart/related; boundary=${boundary}`, accept: "application/json" },
+    body,
+    timeoutMs: 120_000,
+  });
+  if (res.status >= 400) throw driveFail(res);
+  const b = res.body as { id: string; name: string; mimeType: string; webViewLink?: string };
+  return { id: b.id, name: b.name, mimeType: b.mimeType, size, link: b.webViewLink ?? `https://drive.google.com/file/d/${b.id}/view`, folderId: folder?.id ?? null, folderLink: folder?.link || null };
+};
 const GOOGLE_SHEET = "application/vnd.google-apps.spreadsheet";
 
 /** Accepts a Drive URL (…/d/<id>/…, …/folders/<id>, ?id=<id>) or a bare ID. */
@@ -1847,7 +1995,8 @@ const whatsappWebSend: AppAction = async (p, services) => {
   const again = /^(yes|true|1|haan|ha|han)$/i.test(toText(p.sendAgain).trim());
   const recentSent = services.integrations?.whatsappWeb?.recentSent;
   const to = toText(p.to).trim();
-  if (hours > 0 && !again && recentSent && to && text.trim()) {
+  // Files (a quotation PDF) always go: the outbox keeps only the text, so two files with the same caption would look alike.
+  if (hours > 0 && !again && recentSent && to && text.trim() && (toText(p.fileSource) || "none") === "none") {
     const earlier = await recentSent(toText(p.credential), to, hours);
     const same = earlier.find((e) => sameText(e.text) === sameText(text));
     const repeats = cards.map((c) => ({ c, at: earlier.find((e) => e.text.includes(c.text))?.at })).filter((x): x is { c: (typeof cards)[number]; at: string } => Boolean(x.at));
@@ -1866,8 +2015,16 @@ const whatsappWebSend: AppAction = async (p, services) => {
       };
     }
   }
+  // A file kept in Google Drive (e.g. a client's quotation): fetched, then sent like any file.
+  let file: Json = {};
+  if (toText(p.fileSource) === "drive") {
+    if (!toText(p.driveFile).trim()) throw new StepError("Which Drive file? Give its ID or link");
+    const { accessToken } = await account({ credential: p.driveCredential || p.cardsCredential }, "google", services);
+    const f = await driveDownload(services, accessToken, p.driveFile);
+    file = { fileSource: "base64", fileBase64: f.base64, fileName: toText(p.fileName).trim() || f.fileName, mimetype: f.mimetype };
+  }
   const base = WHATSAPP_WEB_ACTIONS["app.whatsappWeb.send"]!;
-  const r = (await base({ ...p, text }, services)) as Json;
+  const r = (await base({ ...p, ...file, text }, services)) as Json;
   return cards.length ? { ...r, leadsSent: cards.map((c) => c.name) } : r;
 };
 
@@ -1876,6 +2033,7 @@ export const APP_ACTIONS: Record<string, AppAction> = {
   ...WHATSAPP_WEB_ACTIONS,
   "app.whatsappWeb.send": whatsappWebSend,
   "app.drive.save": driveSave,
+  "app.drive.saveFile": driveSaveFile,
   "app.drive.find": driveFind,
   "app.drive.read": driveRead,
   "app.whatsapp.send": whatsappSend,

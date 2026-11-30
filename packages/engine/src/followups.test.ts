@@ -344,7 +344,8 @@ describe("follow-ups", () => {
       "🏷 AIS · Contacted · 👤 Ravi",
       "📅 Next follow-up: 24-11-26 (Tue), overdue 2 days",
       "🕑 Last contacted: 20-11-26 · Talked",
-      "📝 asked for catalogue | wants a site visit first",
+      "📝 wants a site visit first",
+      "📝 Earlier: asked for catalogue",
       "📍 Sector 57, Gurugram",
       "💰 Quote: Rs 1,80,000 · 21-11-26",
     ].join("\n");
@@ -365,6 +366,27 @@ describe("follow-ups", () => {
     // IDs typed into the text are taken out.
     await step("app.whatsappWeb.send", { ...wa, to: "+91 98000 00002", text: "Please call Mohan (BA-0001) today", hidePattern: "\\(?BA-\\d{4}\\)?" });
     expect(sent.at(-1)!.text).toBe("Please call Mohan today");
+
+    // Search results can carry the same card; scanning contacts get their own layout with remarks.
+    const [hit] = await step("app.sheets.find", { sheet: "Enquiries", column: "any", value: "Mohan", match: "contains", cards: true, timezone: "Asia/Kolkata" });
+    expect(hit!.card).toBe(mohan);
+    sheets.tabs["Scanning (test)"] = [
+      ["Name", "Designation", "Mobile number", "House number", "Sector", "Address", "Remarks", "Site / Project", "Site Stage", "Owner Name", "Owner Phone", "Visited On", "Added By", "Status", "Next Step"],
+      ["Raju", "Thekedar", "9800000144", "22", "81", "", "met at site | owner abroad, call after 10th", "BPTP plot 22", "Structure", "Sunil", "9800000145", "28-11-26", "Anil", "Trying to reach owner", "call owner"],
+    ];
+    const [scan] = await step("app.sheets.find", { sheet: "Scanning (test)", column: "any", value: "Raju", match: "contains", cards: true, columns: "Name" });
+    expect(scan!.card).toBe(
+      [
+        "*Raju* · 📞 9800000144",
+        "🏗 Thekedar · stage: Structure · Trying to reach owner",
+        "📍 BPTP plot 22 · House 22 · Sector 81",
+        "👤 Owner: Sunil · 📞 9800000145",
+        "📝 owner abroad, call after 10th",
+        "📝 Earlier: met at site",
+        "➡️ Next step: call owner",
+        "🕑 Visited 28-11-26 · added by Anil",
+      ].join("\n"),
+    );
 
     // The morning list can use the same cards.
     const [list] = await step("app.tasks.due", { sheet: "Enquiries", which: "due", output: "person", timezone: "Asia/Kolkata", closedStatuses: "Won, Lost", layout: "leadCards" });

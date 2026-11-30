@@ -647,6 +647,14 @@ export const sheetsFind: NodeDefinition = {
     },
     { kind: "number", name: "limit", label: "Max rows", default: 50, min: 1, max: 500 },
     { kind: "string", name: "columns", label: "Only these columns", expression: false, placeholder: "Owner Name, Status (empty: all)", description: "Return just these columns for each row (plus the row number), so long lists stay short." },
+    {
+      kind: "boolean",
+      name: "cards",
+      label: "Add a ready card per row",
+      default: false,
+      description: "Each row also comes as card: a short WhatsApp block (name, phone, type, status, who has it, dates, newest notes or remarks, place, quote), the same layout as lead cards in messages.",
+    },
+    { kind: "string", name: "timezone", label: "Time zone for the cards", expression: false, placeholder: "Asia/Kolkata", showIf: { field: "cards", equals: [true] } },
   ],
   outputSample: { found: true, row: 7, Name: "Mehta Traders", Phone: "9812345678", Status: "Quoted" },
 };
@@ -801,6 +809,37 @@ export const calendarCreate: NodeDefinition = {
 // ---------------------------------------------------------------------------
 
 const DRIVE_NOTE = "Conduit can only see Drive files it created, or that were opened with it.";
+
+export const driveSaveFile: NodeDefinition = {
+  ...action,
+  type: "app.drive.saveFile",
+  name: "Google Drive: save a received file",
+  description: "Keeps a photo or PDF someone sent on WhatsApp (or base64 from another step) in Google Drive, in a folder path like \"Quotations/BA-0016 Mohan\" (folders are made where missing). Gives back the file's ID and link.",
+  icon: "HardDrive",
+  app: "google",
+  keywords: ["google", "drive", "save", "upload", "file", "pdf", "photo", "quotation", "folder", "store"],
+  asTool: { name: "save_file_to_drive", description: "Save a file someone sent into a Google Drive folder." },
+  fields: [
+    { kind: "credential", name: "credential", label: "Google account", app: "google", required: true },
+    {
+      kind: "select",
+      name: "fileSource",
+      label: "File",
+      default: "media",
+      options: [
+        { value: "media", label: "A received photo or file (WhatsApp media ID)" },
+        { value: "base64", label: "File content from another step (base64)" },
+      ],
+    },
+    { kind: "string", name: "mediaId", label: "Media ID", required: true, aiFill: true, showIf: { field: "fileSource", equals: ["media"] }, placeholder: "${['$input']['media']['id']}" },
+    { kind: "string", name: "content", label: "File content (base64)", required: true, showIf: { field: "fileSource", equals: ["base64"] } },
+    { kind: "string", name: "mimetype", label: "File type", showIf: { field: "fileSource", equals: ["base64"] }, placeholder: "application/pdf" },
+    { kind: "string", name: "fileName", label: "File name", required: true, aiFill: true, placeholder: "30-11-26 AIS-QT-0001 Mohan.pdf" },
+    { kind: "string", name: "folderPath", label: "Folder path", aiFill: true, placeholder: "Quotations/BA-0016 Mohan", description: "Folders separated by /, made where missing. A folder starting with an ID (BA-0016) is found again by that ID." },
+    { kind: "string", name: "folder", label: "Inside folder", placeholder: "Folder link or ID (optional: My Drive)" },
+  ],
+  outputSample: { id: "1AbCdEfGhIjKlMnOp", name: "30-11-26 AIS-QT-0001 Mohan.pdf", mimeType: "application/pdf", size: 182344, link: "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view", folderId: "1FoLdEr", folderLink: "https://drive.google.com/drive/folders/1FoLdEr" },
+};
 
 export const driveSave: NodeDefinition = {
   ...action,
@@ -1050,6 +1089,7 @@ export const APP_ACTION_DEFINITIONS: readonly NodeDefinition[] = [
   followupsRemind,
   followupsAnswered,
   driveSave,
+  driveSaveFile,
   driveFind,
   driveRead,
   postgresQuery,

@@ -159,6 +159,8 @@ export function createHttpClient(opts: { allowPrivateNetwork: boolean; retryDela
         headers[k] = v;
       });
       const type = headers["content-type"] ?? "";
+      // Files (a PDF from Drive): the bytes as base64, so nothing is lost by reading them as text.
+      if (req.binary && res.status < 400) return { status: res.status, headers, body: raw.toString("base64"), url: url.href };
       let parsed: unknown = raw.toString("utf8");
       if (type.includes("json")) {
         try {
