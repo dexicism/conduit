@@ -248,6 +248,11 @@ describe("follow-ups", () => {
     ];
     const [out] = await step("app.tasks.due", { sheet: "Enquiries", which: "due", output: "summary", timezone: "Asia/Kolkata", closedStatuses: "Won, Lost", extraColumns: "Meeting / Visit, Last Call Result" });
     expect(out!.text).toContain("• Ravi: Mohan, due today [BA-0007] · Meeting / Visit: 26-11-26 15:00 · Last Call Result: Talked");
+    // Cards for people: a block per lead, no IDs, the newest part of long notes.
+    sheets.tabs.Enquiries![1]!.push("first call, asked for a catalogue and prices for six windows | second call, wants a site visit before deciding anything at all");
+    sheets.tabs.Enquiries![0]!.push("Notes");
+    const [card] = await step("app.tasks.due", { sheet: "Enquiries", which: "due", output: "person", timezone: "Asia/Kolkata", closedStatuses: "Won, Lost", extraColumns: "Meeting / Visit, Notes", layout: "cards", showIds: false });
+    expect(card!.text).toBe("*Mohan*\n   ⏰ due today · Contacted\n   📅 Meeting / Visit: 26-11-26 15:00\n   📝 Notes: second call, wants a site visit before deciding anything at all");
     expect(out!.text).not.toContain("Kiran");
   });
 
@@ -270,6 +275,14 @@ describe("follow-ups", () => {
     expect(sheets.tabs.Enquiries![1]).toEqual(["BA-0001", "Mohan", "Ravi", "02-12-26"]);
     expect(sheets.tabs.Enquiries![3]).toEqual(["BA-0003", "Vikas", "", ""]);
     expect(sheets.tabs.Activity!.slice(1).map((r) => [r[1], r[3], r[4], r[5]])).toEqual([["Vikas", "2", "Mohan", "Assigned To: (empty) -> Ravi; Next Follow-up: (empty) -> 02-12-26"]]);
+  });
+
+  it("finds rows by a shortened name only when exactly one row has it", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [["Owner Name", "Assigned To"], ["Nexora Hospitality (Architect Param)", ""], ["Kiran Sharma", ""], ["Kiran Verma", ""]];
+    const [out] = await step("app.sheets.updateMany", { sheet: "Enquiries", findColumn: "Owner Name", changes: "Nexora Hospitality | Assigned To = Ravi\nKiran | Assigned To = Anil" });
+    expect(out).toMatchObject({ updated: 1, problems: ["Kiran: 2 rows contain that (rows 3, 4); be more exact"] });
+    expect(sheets.tabs.Enquiries!.map((r) => r[1])).toEqual(["Assigned To", "Ravi", "", ""]);
   });
 
   it("lists only some statuses when asked (open quotations)", async () => {

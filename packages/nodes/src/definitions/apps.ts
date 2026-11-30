@@ -475,6 +475,17 @@ export const tasksDue: NodeDefinition = {
       description: "If your sheet has names in Assigned To but no phone numbers, give a tab with Name and Phone columns and each person's number is filled in from there.",
     },
     {
+      kind: "select",
+      name: "layout",
+      label: "List layout",
+      default: "compact",
+      options: [
+        { value: "compact", label: "Compact: one line per task" },
+        { value: "cards", label: "Cards: a small block per task (easier on a phone)" },
+      ],
+    },
+    { kind: "boolean", name: "showIds", label: "Show IDs in the list", default: true },
+    {
       kind: "string",
       name: "onlyStatuses",
       label: "Only these statuses",

@@ -409,7 +409,16 @@ const sheetsUpdateMany: AppAction = async (p, services) => {
   const seen = new Set<number>();
   for (const line of lines) {
     const [key, ...parts] = line.split("|").map((x) => x.trim());
-    const matches = rows.map((cells, i) => ({ cells, row: i + 2 })).filter((r) => key && cellMatches(r.cells[findCol] ?? "", key, how));
+    let matches = rows.map((cells, i) => ({ cells, row: i + 2 })).filter((r) => key && cellMatches(r.cells[findCol] ?? "", key, how));
+    // A shortened name ("Nexora Hospitality" for "Nexora Hospitality (Architect Param)"): use it only if exactly one row contains it.
+    if (!matches.length && how === "equals" && key && key.length >= 3) {
+      const loose = rows.map((cells, i) => ({ cells, row: i + 2 })).filter((r) => norm(r.cells[findCol] ?? "").includes(norm(key)));
+      if (loose.length === 1) matches = loose;
+      else if (loose.length > 1) {
+        problems.push(`${key}: ${loose.length} rows contain that (rows ${loose.slice(0, 5).map((m) => m.row).join(", ")}); be more exact`);
+        continue;
+      }
+    }
     if (!matches.length) {
       problems.push(`${key}: not found`);
       continue;
@@ -851,6 +860,24 @@ function taskColumns(header: string[]) {
   };
 }
 
+/** Long cells (notes kept as "old | older | newest") show only their newest part, shortened. */
+function latestPart(v: string, max = 110): string {
+  let s = v.trim();
+  if (s.length > max && s.includes(" | ")) s = s.slice(s.lastIndexOf(" | ") + 3).trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+function cardIcon(column: string): string {
+  const c = column.toLowerCase();
+  if (/note|remark|comment/.test(c)) return "📝";
+  if (/meeting|visit/.test(c)) return "📅";
+  if (/quote|amount|price/.test(c)) return "💰";
+  if (/call/.test(c)) return "☎️";
+  if (/contact/.test(c)) return "🕑";
+  if (/location|address|area|sector/.test(c)) return "📍";
+  return "•";
+}
+
 const tasksAdd: AppAction = async (p, services) => {
   const { accessToken } = await account(p, "google", services);
   const id = spreadsheetIdOf(p.spreadsheetId);
@@ -1047,8 +1074,17 @@ const tasksDue: AppAction = async (p, services) => {
 
   const more = (t: (typeof tasks)[number]) => ("more" in t && t.more ? Object.entries(t.more).map(([k, v]) => ` · ${k}: ${v}`).join("") : "");
   const when = (d: number | null) => (d === null ? "no due date" : d > 1 ? `${d} days overdue` : d === 1 ? "1 day overdue" : d === 0 ? "due today" : d === -1 ? "due tomorrow" : `due in ${-d} days`);
-  const line = (t: (typeof tasks)[number]) =>
-    `• ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}${t.customerPhone ? `, ${t.customerPhone}` : ""}: ${when(t.overdueDays)}${t.status ? `, ${t.status}` : ""}${t.id ? ` [${t.id}]` : ""}${more(t)}`;
+  const showIds = p.showIds !== false && toText(p.showIds) !== "false";
+  const cards = toText(p.layout) === "cards";
+  const compactLine = (t: (typeof tasks)[number]) =>
+    `• ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}${t.customerPhone ? `, ${t.customerPhone}` : ""}: ${when(t.overdueDays)}${t.status ? `, ${t.status}` : ""}${showIds && t.id ? ` [${t.id}]` : ""}${more(t)}`;
+  // "cards": one small block per task, easy to read on a phone: name and phone, then when and status, then each extra on its own line.
+  const cardLine = (t: (typeof tasks)[number]) => {
+    const head = `*${t.task || t.customer}*${t.task && t.customer ? ` (${t.customer})` : ""}${t.customerPhone ? ` · 📞 ${t.customerPhone}` : ""}${showIds && t.id ? ` [${t.id}]` : ""}`;
+    const extras = "more" in t && t.more ? Object.entries(t.more).map(([k, v]) => `\n   ${cardIcon(k)} ${k}: ${latestPart(String(v))}`).join("") : "";
+    return `${head}\n   ⏰ ${when(t.overdueDays)}${t.status ? ` · ${t.status}` : ""}${extras}`;
+  };
+  const line = cards ? cardLine : compactLine;
   if (p.output === "person") {
     const groups = new Map<string, typeof tasks>();
     for (const t of tasks) {
@@ -1063,7 +1099,7 @@ const tasksDue: AppAction = async (p, services) => {
       overdue: list.filter((t) => (t.overdueDays ?? -1) > 0).length,
       dueToday: list.filter((t) => t.overdueDays === 0).length,
       today,
-      text: [...list.slice(0, max).map(line), ...(list.length > max ? [`…and ${list.length - max} more`] : [])].join("\n"),
+      text: [...list.slice(0, max).map(line), ...(list.length > max ? [`…and ${list.length - max} more`] : [])].join(cards ? "\n\n" : "\n"),
       tasks: list,
     }));
     return people.length ? people : { none: true, today };
