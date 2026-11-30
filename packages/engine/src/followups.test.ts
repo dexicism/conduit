@@ -277,6 +277,14 @@ describe("follow-ups", () => {
     expect(sheets.tabs.Activity!.slice(1).map((r) => [r[1], r[3], r[4], r[5]])).toEqual([["Vikas", "2", "Mohan", "Assigned To: (empty) -> Ravi; Next Follow-up: (empty) -> 02-12-26"]]);
   });
 
+  it("searches the other tabs when one of several is missing, and says which", async () => {
+    const { step } = setup();
+    const out = await step("app.sheets.find", { sheet: "Enquiries, Renamed Tab", column: "any", value: "Mohan", match: "contains" });
+    expect(out[0]).toMatchObject({ found: true, "Owner Name": "Mohan", missingTabs: "Not searched, the tab isn't there (renamed?): Renamed Tab" });
+    const none = await step("app.sheets.find", { sheet: "Enquiries, Renamed Tab", column: "any", value: "Nobody", match: "contains" });
+    expect(none[0]).toMatchObject({ found: false, missingTabs: "Not searched, the tab isn't there (renamed?): Renamed Tab" });
+  });
+
   it("finds rows by a shortened name only when exactly one row has it", async () => {
     const { sheets, step } = setup();
     sheets.tabs.Enquiries = [["Owner Name", "Assigned To"], ["Nexora Hospitality (Architect Param)", ""], ["Kiran Sharma", ""], ["Kiran Verma", ""]];

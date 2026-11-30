@@ -677,8 +677,23 @@ const sheetsFind: AppAction = async (p, services) => {
   const many = tabs.length > 1;
   const found: Json[] = [];
   let total = 0; // every match, also the ones past the limit, so counts are right
+  // Several tabs: one that's missing (renamed or deleted) is skipped and named, instead of failing the whole search.
+  const missing: string[] = [];
+  const tableOf = async (tab: unknown) => {
+    try {
+      return await readTable(services, accessToken, id, tab);
+    } catch (err) {
+      if (many && /unable to parse range|not found|no tab/i.test((err as Error).message)) {
+        if (!missing.includes(String(tab))) missing.push(String(tab));
+        return null;
+      }
+      throw err;
+    }
+  };
   for (const tab of many ? tabs : [p.sheet]) {
-    const { header, rows } = await readTable(services, accessToken, id, tab);
+    const table = await tableOf(tab);
+    if (!table) continue;
+    const { header, rows } = table;
     let col = -1;
     if (!anyColumn) {
       col = header.findIndex((h) => h.toLowerCase() === column.toLowerCase());
@@ -715,7 +730,9 @@ const sheetsFind: AppAction = async (p, services) => {
     for (const pass of anyColumn ? ["close"] : ["words", "close"]) {
       if (pass === "words" && found.length) continue;
       for (const tab of many ? tabs : [p.sheet]) {
-        const { header, rows } = await readTable(services, accessToken, id, tab);
+        const table = await tableOf(tab);
+        if (!table) continue;
+        const { header, rows } = table;
         for (let i = 0; i < rows.length && found.length < limit; i++) {
           const key = `${many ? String(tab) : ""}:${i + 2}`;
           if (seenRows.has(key)) continue;
@@ -728,8 +745,11 @@ const sheetsFind: AppAction = async (p, services) => {
       }
     }
   }
+  if (missing.length && missing.length === tabs.length) throw new StepError(`None of these tabs exist any more: ${missing.join(", ")}`);
+  const note = missing.length ? { missingTabs: `Not searched, the tab isn't there (renamed?): ${missing.join(", ")}` } : {};
+  if (found[0] && missing.length) found[0] = { ...found[0], ...note };
   // Always one item at least, so the workflow can branch on "found".
-  return found.length ? found : { found: false, row: null };
+  return found.length ? found : { found: false, row: null, ...note };
 };
 
 /** How many single-letter edits turn a into b (stops early past `max`). */
