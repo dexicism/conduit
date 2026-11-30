@@ -367,6 +367,25 @@ export async function readMediaFile(db: Db, workspaceId: ObjectId, id: string): 
   return { base64: Buffer.from(doc.data.buffer).toString("base64"), mimetype: doc.mimetype, fileName: doc.fileName, size: doc.size };
 }
 
+/** Text messages that went out to `to` in the last `hours` (newest first), to spot sending the same thing twice. */
+export async function recentWhatsappWeb(
+  db: Db,
+  workspaceId: ObjectId,
+  credentialId: string,
+  to: string,
+  hours: number,
+  countryCode?: string | null,
+): Promise<Array<{ text: string; at: string }>> {
+  const jid = toJid(to, countryCode);
+  const since = new Date(Date.now() - Math.max(0, hours) * 3_600_000);
+  const docs = await whatsappWebCollections(db)
+    .outbox.find({ credentialId, workspaceId, to: jid, status: "sent", text: { $ne: null }, createdAt: { $gte: since } }, { projection: { text: 1, createdAt: 1 } })
+    .sort({ createdAt: -1 })
+    .limit(100)
+    .toArray();
+  return docs.map((d) => ({ text: d.text ?? "", at: d.createdAt.toISOString() }));
+}
+
 /** Saves a message to send at `dueAt`. The worker that holds the number sends it then (or as soon as it's back, if it was off). */
 export async function scheduleWhatsappWeb(db: Db, workspaceId: ObjectId, credentialId: string, input: { to: string; text: string; dueAt: Date; createdBy?: string | null; countryCode?: string | null }) {
   const to = toJid(input.to, input.countryCode);

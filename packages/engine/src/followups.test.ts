@@ -293,6 +293,93 @@ describe("follow-ups", () => {
     expect(sheets.tabs.Enquiries!.map((r) => r[1])).toEqual(["Assigned To", "Ravi", "", ""]);
   });
 
+  it("won't save a lost lead without a lost reason, in one change, many at once, or a new row", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Status", "Lost Reason", "Notes"],
+      ["BA-0001", "Mohan", "Contacted", "", ""],
+      ["BA-0002", "Kiran", "Contacted", "", ""],
+      ["BA-0003", "Vikas", "Lost", "", "old lost lead"],
+    ];
+    const rule = { requireWhen: "Status = Lost, Not Interested -> Lost Reason" };
+    const update = (cols: Array<{ key: string; value: string }>, value = "BA-0001") =>
+      step("app.sheets.update", { sheet: "Enquiries", findBy: "value", column: "Lead ID", value, match: "equals", emptyValues: "keep", columns: cols, ...rule });
+    await expect(update([{ key: "Status", value: "Lost" }, { key: "Lost Reason", value: "" }])).rejects.toThrow('Not saved: Status "Lost" needs a Lost Reason too');
+    expect(sheets.tabs.Enquiries![1]![2]).toBe("Contacted");
+    await update([{ key: "Status", value: "Lost" }, { key: "Lost Reason", value: "Price too high" }]);
+    expect(sheets.tabs.Enquiries![1]!.slice(2, 4)).toEqual(["Lost", "Price too high"]);
+    // A change that doesn't touch the status or the reason still goes through on an old lost lead.
+    await update([{ key: "Notes", value: "called again" }], "BA-0003");
+    expect(sheets.tabs.Enquiries![3]![4]).toBe("called again");
+
+    const [many] = await step("app.sheets.updateMany", { sheet: "Enquiries", findColumn: "Owner Name", changes: "Kiran | Status = not interested\nVikas | Lost Reason = No response", ...rule });
+    expect(many).toMatchObject({ updated: 1, problems: ['Kiran: not saved, Status "not interested" needs a Lost Reason too. Ask for it, then save both together'] });
+    expect(sheets.tabs.Enquiries![2]![2]).toBe("Contacted");
+    expect(sheets.tabs.Enquiries![3]![3]).toBe("No response");
+
+    await expect(step("app.sheets.append", { sheet: "Enquiries", columns: [{ key: "Owner Name", value: "Anil" }, { key: "Status", value: "Lost" }], ...rule })).rejects.toThrow("needs a Lost Reason");
+    expect(sheets.tabs.Enquiries).toHaveLength(4);
+  });
+
+  it("adds tidy lead cards to messages and questions, and won't send the same details twice", async () => {
+    const { sheets, sent, step, services } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Phone No.", "Enquiry Type", "Status", "Assigned To", "Next Follow-up", "Last Contacted", "Notes", "Location / Address", "Quote Amount", "Quote Date", "Lost Reason", "Last Call Result"],
+      ["BA-0001", "Mohan", "9800000101", "AIS", "Contacted", "Ravi", "24-11-26", "20-11-26", "asked for catalogue | wants a site visit first", "Sector 57, Gurugram", "180000", "21-11-26", "", "Talked"],
+      ["BA-0002", "Kiran Sharma", "9800000102", "Brio, Architect", "Lost", "", "", "", "", "", "", "", "Price too high", ""],
+      ["BA-0003", "Kiran Verma", "9800000103", "Kent", "New", "", "", "", "", "", "", "", "", ""],
+    ];
+    const cardOf = (r: Record<string, unknown>) => String(r.text ?? "");
+    const mohan = [
+      "*Mohan* · 📞 9800000101",
+      "🏷 AIS · Contacted · 👤 Ravi",
+      "📅 Next follow-up: 24-11-26 (Tue), overdue 2 days",
+      "🕑 Last contacted: 20-11-26 · Talked",
+      "📝 asked for catalogue | wants a site visit first",
+      "📍 Sector 57, Gurugram",
+      "💰 Quote: Rs 1,80,000 · 21-11-26",
+    ].join("\n");
+    const lost = "*Kiran Sharma* · 📞 9800000102\n🏷 Brio, Architect · Lost · 👤 not assigned\n❌ Lost reason: Price too high";
+    const wa = { credential: "w", cardsCredential: "g", cardsSpreadsheetId: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", cardsSheet: "Enquiries", timezone: "Asia/Kolkata" };
+
+    // A question carries the cards too (and its reminders repeat them).
+    await step("app.followups.ask", { whatsapp: "w", person: "Ravi", phonesFrom: "Team", about: "Mohan", question: "Ravi, any update on this one?", leads: "BA-0001", timezone: "Asia/Kolkata" });
+    expect(sent.at(-1)!.text).toBe(`Ravi, any update on this one?\n\n${mohan}`);
+
+    // By ID, exact name or phone; a name two leads share is refused.
+    await expect(step("app.whatsappWeb.send", { ...wa, to: "+91 98000 00001", text: "Hi", leads: "Kiran" })).rejects.toThrow('"Kiran" matches 2 leads (Kiran Sharma 9800000102; Kiran Verma 9800000103): use the Lead ID');
+    const before = sent.length;
+    await step("app.whatsappWeb.send", { ...wa, to: "+91 98000 00001", text: "Ravi, Anil gave you these two:", leads: "Mohan\n9800000102", hidePattern: "\\(?BA-\\d{4}\\)?" });
+    expect(sent.length).toBe(before + 1);
+    expect(cardOf(sent.at(-1)!)).toBe(`Ravi, Anil gave you these two:\n\n${mohan}\n\n${lost}`);
+
+    // IDs typed into the text are taken out.
+    await step("app.whatsappWeb.send", { ...wa, to: "+91 98000 00002", text: "Please call Mohan (BA-0001) today", hidePattern: "\\(?BA-\\d{4}\\)?" });
+    expect(sent.at(-1)!.text).toBe("Please call Mohan today");
+
+    // The morning list can use the same cards.
+    const [list] = await step("app.tasks.due", { sheet: "Enquiries", which: "due", output: "person", timezone: "Asia/Kolkata", closedStatuses: "Won, Lost", layout: "leadCards" });
+    expect(list!.text).toBe(mohan);
+
+    // Already sent: not again, unless asked; changed details count as new.
+    const outbox: Array<{ to: string; text: string; at: string }> = sent.map((m) => ({ to: m.to, text: m.text ?? "", at: "2026-11-26T07:30:00.000Z" }));
+    services.integrations!.whatsappWeb!.recentSent = async (_c: string, to: string) => outbox.filter((o) => o.to === to).map(({ text, at }) => ({ text, at }));
+    const again = { ...wa, to: "+91 98000 00001", text: "Ravi, your leads:", leads: "BA-0001, BA-0002", skipIfSentHours: 24 };
+    const n = sent.length;
+    const [dup] = await step("app.whatsappWeb.send", again);
+    expect(dup).toMatchObject({ sent: false, alreadySent: true, leadsAlreadySent: [{ name: "Mohan" }, { name: "Kiran Sharma" }], leadsNotSentBefore: [] });
+    expect(String(dup!.sentAt)).toMatch(/^\d\d:\d\d on 26-11$/);
+    const [part] = await step("app.whatsappWeb.send", { ...again, leads: "BA-0001, BA-0003" });
+    expect(part).toMatchObject({ alreadySent: true, leadsAlreadySent: [{ name: "Mohan" }], leadsNotSentBefore: ["Kiran Verma"] });
+    expect(sent.length).toBe(n);
+    await step("app.whatsappWeb.send", { ...again, sendAgain: "yes" });
+    expect(sent.length).toBe(n + 1);
+    sheets.tabs.Enquiries![1]![8] = "asked for catalogue | wants a site visit first | site visit done";
+    const [changed] = await step("app.whatsappWeb.send", { ...again, leads: "BA-0001", text: "Update:" });
+    expect(changed).toMatchObject({ leadsSent: ["Mohan"] });
+    expect(sent.length).toBe(n + 2);
+  });
+
   it("lists only some statuses when asked (open quotations)", async () => {
     const { sheets, step } = setup();
     sheets.tabs.Enquiries = [

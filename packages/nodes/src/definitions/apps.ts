@@ -1,6 +1,7 @@
 import type { NodeDefinition, ParamField } from "../types";
 import { MORE_APP_ACTION_DEFINITIONS } from "./apps-more";
 import { WHATSAPP_WEB_ACTION_DEFINITIONS } from "./apps-whatsapp-web";
+import { hideField, leadCardFields } from "./lead-cards";
 
 export { whatsappWebTrigger } from "./apps-whatsapp-web";
 
@@ -237,6 +238,17 @@ const appendField = (): ParamField => ({
   description: "For these columns the new text goes after what's already there, joined with ' | ', so old notes are never lost.",
 });
 
+/** Rules a row must keep, e.g. a lead marked Lost needs a Lost Reason. */
+const requireField = (): ParamField => ({
+  kind: "string",
+  name: "requireWhen",
+  label: "Required together",
+  expression: false,
+  multiline: true,
+  placeholder: "Status = Lost, Not Interested -> Lost Reason",
+  description: "One rule per line: when a column gets one of these values, the other column must be filled too, or nothing is saved (the message says what's missing).",
+});
+
 const activityFields = (): ParamField[] => [
   {
     kind: "string",
@@ -297,6 +309,8 @@ export const followupsAsk: NodeDefinition = {
     { kind: "string", name: "phonesFrom", label: "Team tab for phone numbers", expression: false, placeholder: "Team" },
     { kind: "string", name: "about", label: "About", aiFill: true, placeholder: "Lead or task, e.g. Mohan" },
     { kind: "string", name: "question", label: "Question", required: true, multiline: true, aiFill: true },
+    ...leadCardFields(),
+    hideField(),
     { kind: "number", name: "waitMinutes", label: "Remind after (minutes)", default: 60, min: 5, max: 10080 },
     { kind: "string", name: "label", label: "Shown in memory as", default: "Checker asked", expression: false },
   ],
@@ -318,6 +332,7 @@ export const followupsRemind: NodeDefinition = {
     { kind: "number", name: "maxReminders", label: "Reminders before giving up", default: 2, min: 0, max: 10 },
     { kind: "number", name: "waitMinutes", label: "Minutes between reminders", default: 60, min: 5, max: 10080 },
     { kind: "string", name: "reminderPrefix", label: "Reminder starts with", default: "Reminder:", expression: false },
+    hideField(),
     { kind: "string", name: "label", label: "Shown in memory as", default: "Checker reminded", expression: false },
   ],
   outputSample: { action: "reminded", id: "F7", person: "Ravi", phone: "+91 98000 00001", about: "Mohan", question: "Is the quotation for Mohan ready?", askedAt: "26-11-26 14:05", reminders: 1, row: 8 },
@@ -369,6 +384,7 @@ export const sheetsAppend: NodeDefinition = {
       valuePlaceholder: "Value",
       description: "Names must match the sheet's first row. Columns you leave out stay empty.",
     },
+    requireField(),
     ...idFields(),
     ...activityFields(),
   ],
@@ -482,6 +498,7 @@ export const tasksDue: NodeDefinition = {
       options: [
         { value: "compact", label: "Compact: one line per task" },
         { value: "cards", label: "Cards: a small block per task (easier on a phone)" },
+        { value: "leadCards", label: "Lead cards: every detail of each lead (phone, type, status, dates, newest note, place, quote)" },
       ],
     },
     { kind: "boolean", name: "showIds", label: "Show IDs in the list", default: true },
@@ -691,6 +708,7 @@ export const sheetsUpdate: NodeDefinition = {
       ],
     },
     appendField(),
+    requireField(),
     ...idFields(),
     ...activityFields(),
   ],
@@ -945,6 +963,7 @@ export const sheetsUpdateMany: NodeDefinition = {
       description: "One line per row: the key, then Column = value pairs separated by |.",
     },
     appendField(),
+    requireField(),
     ...activityFields(),
   ],
   outputSample: { updated: 2, unchanged: 0, problems: [], rows: [{ key: "BA-0016", row: 2, action: "updated", changed: { "Assigned To": "Kiran" } }] },

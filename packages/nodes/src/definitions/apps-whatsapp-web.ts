@@ -1,5 +1,6 @@
 import type { NodeDefinition, ParamField } from "../types";
 import { documentFields } from "./documents";
+import { hideField, leadCardFields } from "./lead-cards";
 
 const action = {
   version: 1,
@@ -139,6 +140,18 @@ export const whatsappWebSend: NodeDefinition = {
       description: "AI steps with shared memory then know this was sent, so a reply like \"done\" makes sense to them.",
     },
     { kind: "string", name: "shareLabel", label: "Shown as", placeholder: "Checker asked", expression: false, showIf: { field: "shareInChat", equals: [true] } },
+    ...leadCardFields("cards"),
+    {
+      kind: "number",
+      name: "skipIfSentHours",
+      label: "Don't repeat within (hours)",
+      default: 0,
+      min: 0,
+      max: 168,
+      description: "If the same message, or the same lead details, already went to this person in this many hours, it isn't sent again: the result says when it went (alreadySent), so the assistant can ask first. 0 = always send.",
+    },
+    { kind: "string", name: "sendAgain", label: "Send again anyway", aiFill: true, placeholder: "yes", description: "yes = send even if it already went out recently." },
+    hideField(),
   ],
   outputSample: { messageId: "3EB0D2F1A9C8B7E6", chatId: "919876543210@s.whatsapp.net", sentFile: null },
 };

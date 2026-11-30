@@ -267,6 +267,33 @@ function appendTo(existing: string, added: string): string | null {
   return `${old} | ${add}`;
 }
 
+/**
+ * Rules like "Status = Lost, Not Interested -> Lost Reason" (one per line): a row can't be
+ * saved in that state while the other column is empty, e.g. a lost lead needs its reason.
+ */
+function requireRules(p: Json, header: string[]) {
+  return toText(p.requireWhen)
+    .split(/\r?\n|;/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      const m = /^(.+?)=(.+?)->(.+)$/.exec(l);
+      if (!m) throw new StepError(`"${l}" isn't a rule like: Status = Lost -> Lost Reason`);
+      return { col: columnIndex(header, m[1]!), values: m[2]!.split(/[,|]/).map((v) => norm(v)).filter(Boolean), need: columnIndex(header, m[3]!) };
+    });
+}
+
+/** The rule a row would break once changed (only rules the change touches count), as a sentence; null when fine. */
+function brokenRule(rules: ReturnType<typeof requireRules>, header: string[], after: Array<string | null>, touched: Iterable<number>): string | null {
+  const t = new Set(touched);
+  for (const r of rules) {
+    if (!t.has(r.col) && !t.has(r.need)) continue;
+    const v = (after[r.col] ?? "").trim();
+    if (r.values.includes(norm(v)) && !(after[r.need] ?? "").trim()) return `${header[r.col]} "${v}" needs a ${header[r.need]} too. Ask for it, then save both together`;
+  }
+  return null;
+}
+
 function appendColumnSet(p: Json, header: string[]): Set<number> {
   return new Set(
     toText(p.appendColumns)
@@ -374,6 +401,8 @@ const sheetsAppend: AppAction = async (p, services) => {
     row[col] = toText(c.value);
     values[header[col]!] = row[col];
   }
+  const broken = brokenRule(requireRules(p, header), header, row, row.map((v, c) => (v === null ? -1 : c)).filter((c) => c >= 0));
+  if (broken) throw new StepError(`Not saved: ${broken}.`);
   const ids = idOptions(p, header);
   const { row: rowNum, updatedRange } = await addRow(services, accessToken, id, p.sheet, row, ids);
   if (ids) values[header[ids.idCol]!] = row[ids.idCol]!;
@@ -407,6 +436,7 @@ const sheetsUpdateMany: AppAction = async (p, services) => {
   const done: Json[] = [];
   const problems: string[] = [];
   const seen = new Set<number>();
+  const rules = requireRules(p, header);
   for (const line of lines) {
     const [key, ...parts] = line.split("|").map((x) => x.trim());
     let matches = rows.map((cells, i) => ({ cells, row: i + 2 })).filter((r) => key && cellMatches(r.cells[findCol] ?? "", key, how));
@@ -461,6 +491,13 @@ const sheetsUpdateMany: AppAction = async (p, services) => {
     const real = changes.filter((c) => (cells[c.col] ?? "") !== c.value);
     if (!real.length) {
       done.push({ key, row, action: "unchanged" });
+      continue;
+    }
+    const after = [...cells];
+    for (const c of real) after[c.col] = c.value;
+    const broken = brokenRule(rules, header, after, real.map((c) => c.col));
+    if (broken) {
+      problems.push(`${key}: not saved, ${broken}`);
       continue;
     }
     for (const c of real) data.push({ range: sheetRange(p.sheet, `${columnLetter(c.col)}${row}`), values: [[asTyped(c.value)]] });
@@ -813,6 +850,8 @@ const sheetsUpdate: AppAction = async (p, services) => {
         const row: Array<string | null> = header.map(() => null);
         row[col] = wanted;
         for (const c of changes) row[c.col] = c.value;
+        const brokenNew = brokenRule(requireRules(p, header), header, row, [col, ...changes.map((c) => c.col)]);
+        if (brokenNew) throw new StepError(`Not saved: ${brokenNew}.`);
         const { row: addedRow } = await addRow(services, accessToken, id, p.sheet, row, idOptions(p, header));
         const added = addedRow ?? NaN;
         await logActivity(services, accessToken, id, p, { row: Number.isFinite(added) ? added : null, name: nameOf(header, row), change: `Added: ${changes.map((c) => `${header[c.col]}=${c.value}`).join("; ")}` });
@@ -837,6 +876,10 @@ const sheetsUpdate: AppAction = async (p, services) => {
     changes.push({ col: ids.idCol, value: nextId(rows, ids.idCol, ids.idPrefix) });
   }
   if (!changes.length) return { action: "unchanged", changed: {}, ...rowObject(header, before, rowNumber) };
+  const planned = [...before];
+  for (const c of changes) planned[c.col] = c.value;
+  const broken = brokenRule(requireRules(p, header), header, planned, changes.map((c) => c.col));
+  if (broken) throw new StepError(`Not saved: ${broken}.`);
   const res = await callJson(services, {
     method: "POST",
     url: `https://sheets.googleapis.com/v4/spreadsheets/${id}/values:batchUpdate`,
@@ -896,6 +939,125 @@ function cardIcon(column: string): string {
   if (/contact/.test(c)) return "🕑";
   if (/location|address|area|sector/.test(c)) return "📍";
   return "•";
+}
+
+// ---------------------------------------------------------------------------
+// Lead cards: a client's details laid out the same way in every message
+// ---------------------------------------------------------------------------
+
+const CLOSED_LEAD = /^(won|lost|not interested|not required right now|closed|cancelled|canceled)$/i;
+
+function rupees(v: string): string {
+  const s = v.trim();
+  if (!s) return "";
+  if (/^\d+(\.\d+)?$/.test(s)) return `Rs ${Number(s).toLocaleString("en-IN")}`;
+  return /^(rs|₹)/i.test(s) ? s : `Rs ${s}`;
+}
+
+/**
+ * One lead as a short WhatsApp block: name and phone; type, status and who has it;
+ * next follow-up (with how late), last contacted; then the newest note, place, meeting,
+ * quote, lost reason and referrer when there are any. Columns are found by name.
+ */
+export function leadCardText(header: string[], cells: string[], today: string): string {
+  const find = (...names: string[]) => header.findIndex((h) => names.includes(h.trim().toLowerCase()));
+  const get = (...names: string[]) => {
+    const c = find(...names);
+    return c >= 0 ? (cells[c] ?? "").trim() : "";
+  };
+  const name = get("owner name", "name", "customer name", "client name", "contact name", "customer", "client") || "(no name)";
+  const phone = get("phone no.", "phone no", "phone", "phone number", "mobile", "mobile number", "owner phone", "contact number");
+  const type = get("enquiry type", "type", "role");
+  const status = get("status", "stage");
+  const who = get("assigned to");
+  const next = get("next follow-up", "next follow up", "next followup", "follow-up date");
+  const last = get("last contacted", "visited on");
+  const call = get("last call result");
+  const notes = get("notes", "note", "remarks", "remark", "comments");
+  const place = get("location / address", "location", "address", "site / project", "site");
+  const meeting = get("meeting / visit", "meeting");
+  const quote = [rupees(get("quote amount")), get("quote date"), get("quote code")].filter(Boolean);
+  const lost = get("lost reason");
+  const referred = get("referred by");
+  const closed = CLOSED_LEAD.test(status);
+  const lines = [`*${name}* · 📞 ${phone || "no number"}`];
+  const tags = [type && `🏷 ${type}`, status || "no status", find("assigned to") >= 0 ? `👤 ${who || "not assigned"}` : ""].filter(Boolean);
+  lines.push(tags.join(" · "));
+  if (!closed) {
+    const d = dueDay(next);
+    let when = next || "not set";
+    if (d) {
+      const diff = dayDiff(today, d);
+      const day = new Date(`${d}T00:00:00Z`).toLocaleDateString("en-GB", { weekday: "short", timeZone: "UTC" });
+      when = `${next} (${day})${diff > 1 ? `, overdue ${diff} days` : diff === 1 ? ", overdue 1 day" : diff === 0 ? ", today" : diff === -1 ? ", tomorrow" : `, in ${-diff} days`}`;
+    }
+    lines.push(`📅 Next follow-up: ${when}`);
+  }
+  if (last) lines.push(`🕑 Last contacted: ${last}${call ? ` · ${call}` : ""}`);
+  else if (call) lines.push(`🕑 Last call: ${call}`);
+  else if (!closed && find("last contacted") >= 0) lines.push("🕑 Last contacted: not recorded");
+  if (notes) lines.push(`📝 ${latestPart(notes, 160)}`);
+  if (place) lines.push(`📍 ${latestPart(place, 120)}`);
+  if (meeting) lines.push(`🗓 Meeting / visit: ${meeting}`);
+  if (quote.length) lines.push(`💰 Quote: ${quote.join(" · ")}`);
+  if (lost || /^(lost|not interested)$/i.test(status)) lines.push(`❌ Lost reason: ${lost || "not recorded"}`);
+  if (referred) lines.push(`🤝 Referred by: ${referred}`);
+  return lines.join("\n");
+}
+
+/** "BA-0016, Mohan" or one per line: the leads someone wants details of. */
+export function leadList(v: unknown): string[] {
+  return [...new Set(toText(v).split(/\r?\n|[,;]/).map((x) => x.trim()).filter(Boolean))];
+}
+
+/**
+ * Finds leads by Lead ID, name (exact, or a part only one lead has) or phone number and
+ * makes a card for each. Anything not found, or matching several leads, is a problem.
+ */
+export async function leadCards(
+  where: { credential: unknown; spreadsheetId: unknown; sheet: unknown; timezone?: unknown },
+  services: EngineServices,
+  wanted: string[],
+): Promise<{ cards: Array<{ key: string; name: string; phone: string; row: number; text: string }>; problems: string[] }> {
+  const { accessToken } = await account({ credential: where.credential }, "google", services);
+  const id = spreadsheetIdOf(where.spreadsheetId);
+  const sheet = toText(where.sheet).trim() || "Enquiries";
+  const { header, rows } = await readTable(services, accessToken, id, sheet);
+  const find = (...names: string[]) => header.findIndex((h) => names.includes(h.trim().toLowerCase()));
+  const idCol = find("lead id", "id");
+  const nameCol = find("owner name", "name", "customer name", "client name", "contact name");
+  const phoneCol = find("phone no.", "phone no", "phone", "phone number", "mobile", "owner phone");
+  let tz = toText(where.timezone).trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+  } catch {
+    tz = "UTC";
+  }
+  const today = todayIn(services.now(), tz);
+  const all = rows.map((cells, i) => ({ cells, row: i + 2 })).filter((r) => r.cells.some((c) => (c ?? "").trim()));
+  const at = (r: { cells: string[] }, c: number) => (c >= 0 ? (r.cells[c] ?? "").trim() : "");
+  const cards: Array<{ key: string; name: string; phone: string; row: number; text: string }> = [];
+  const problems: string[] = [];
+  const seen = new Set<number>();
+  for (const key of wanted) {
+    let hits = idCol >= 0 ? all.filter((r) => norm(at(r, idCol)) === norm(key)) : [];
+    if (!hits.length && nameCol >= 0) hits = all.filter((r) => norm(at(r, nameCol)) === norm(key));
+    if (!hits.length && phoneCol >= 0 && key.replace(/\D/g, "").length >= 10) hits = all.filter((r) => cellMatches(at(r, phoneCol), key, "phone"));
+    if (!hits.length && nameCol >= 0 && key.length >= 3) hits = all.filter((r) => norm(at(r, nameCol)).includes(norm(key)));
+    if (!hits.length) {
+      problems.push(`"${key}" isn't in ${sheet}`);
+      continue;
+    }
+    if (hits.length > 1) {
+      problems.push(`"${key}" matches ${hits.length} leads (${hits.slice(0, 4).map((h) => `${at(h, nameCol)} ${at(h, phoneCol)}`.trim()).join("; ")}): use the Lead ID`);
+      continue;
+    }
+    const hit = hits[0]!;
+    if (seen.has(hit.row)) continue;
+    seen.add(hit.row);
+    cards.push({ key, name: at(hit, nameCol), phone: at(hit, phoneCol), row: hit.row, text: leadCardText(header, hit.cells, today) });
+  }
+  return { cards, problems };
 }
 
 const tasksAdd: AppAction = async (p, services) => {
@@ -1104,7 +1266,10 @@ const tasksDue: AppAction = async (p, services) => {
     const extras = "more" in t && t.more ? Object.entries(t.more).map(([k, v]) => `\n   ${cardIcon(k)} ${k}: ${latestPart(String(v))}`).join("") : "";
     return `${head}\n   ⏰ ${when(t.overdueDays)}${t.status ? ` · ${t.status}` : ""}${extras}`;
   };
-  const line = cards ? cardLine : compactLine;
+  // "leadCards": the same full card the team gets in every other message about a lead.
+  const leadLine = (t: (typeof tasks)[number]) => leadCardText(header, rows[t.row - 2] ?? [], today);
+  const full = toText(p.layout) === "leadCards";
+  const line = full ? leadLine : cards ? cardLine : compactLine;
   if (p.output === "person") {
     const groups = new Map<string, typeof tasks>();
     for (const t of tasks) {
@@ -1119,7 +1284,7 @@ const tasksDue: AppAction = async (p, services) => {
       overdue: list.filter((t) => (t.overdueDays ?? -1) > 0).length,
       dueToday: list.filter((t) => t.overdueDays === 0).length,
       today,
-      text: [...list.slice(0, max).map(line), ...(list.length > max ? [`…and ${list.length - max} more`] : [])].join(cards ? "\n\n" : "\n"),
+      text: [...list.slice(0, max).map(line), ...(list.length > max ? [`…and ${list.length - max} more`] : [])].join(cards || full ? "\n\n" : "\n"),
       tasks: list,
     }));
     return people.length ? people : { none: true, today };
@@ -1518,8 +1683,15 @@ const followupAsk: AppAction = async (p, services) => {
   const col = followupColumns(header);
   const person = toText(p.person).trim();
   const about = toText(p.about).trim();
-  const question = toText(p.question).trim();
+  let question = toText(p.question).trim();
   if (!question) throw new StepError("The question is empty");
+  const wanted = leadList(p.leads);
+  if (wanted.length) {
+    const found = await leadCards({ credential: p.credential, spreadsheetId: p.spreadsheetId, sheet: toText(p.leadsSheet).trim() || "Enquiries", timezone: p.timezone }, services, wanted);
+    if (found.problems.length) throw new StepError(`Not asked: ${found.problems.join("; ")}`);
+    question = [question, ...found.cards.map((c) => c.text)].join("\n\n");
+  }
+  question = hideText(question, p.hidePattern);
   let phone = toText(p.phone).trim();
   if (!phone && person && toText(p.phonesFrom).trim()) phone = (await teamPhones(services, accessToken, id, toText(p.phonesFrom).trim())).get(norm(person)) ?? "";
   if (!phone) throw new StepError(`No phone number for ${person || "that person"}. Add it to the Team tab.`);
@@ -1566,7 +1738,7 @@ const followupRemind: AppAction = async (p, services) => {
     const info = { id: cell(col.ID), person: cell(col.Person), phone: cell(col.Phone), about: cell(col.About), question: cell(col.Question), askedAt: cell(col["Asked At"]), reminders: done, row: i + 2 };
     if (done < max) {
       try {
-        await sendAndRemember(services, toText(p.whatsapp), info.phone, `${toText(p.reminderPrefix).trim() || "Reminder:"} ${info.question}`, toText(p.label).trim() || "Follow-up reminder");
+        await sendAndRemember(services, toText(p.whatsapp), info.phone, hideText(`${toText(p.reminderPrefix).trim() || "Reminder:"} ${info.question}`, p.hidePattern), toText(p.label).trim() || "Follow-up reminder");
       } catch (e) {
         out.push({ action: "failed", error: (e as Error).message, ...info });
         continue;
@@ -1612,9 +1784,78 @@ const followupAnswered: AppAction = async (p, services) => {
   return { marked: about.length, about };
 };
 
+const sameText = (a: string) => a.toLowerCase().replace(/\s+/g, " ").trim();
+
+/** Takes a pattern (e.g. internal IDs like BA-0016) out of a message, tidying the gaps it leaves. */
+export function hideText(text: string, pattern: unknown): string {
+  const hide = toText(pattern).trim();
+  if (!hide) return text;
+  let re: RegExp;
+  try {
+    re = new RegExp(`[ \\t]*(?:${hide})`, "g");
+  } catch {
+    throw new StepError(`"${hide}" isn't a valid pattern to remove`);
+  }
+  return text.replace(re, "").replace(/\(\s*\)/g, "").replace(/[ \t]+\n/g, "\n");
+}
+
+function sentTime(iso: string): string {
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+      .formatToParts(new Date(iso))
+      .map((x) => [x.type, x.value]),
+  );
+  return `${p.hour}:${p.minute} on ${p.day}-${p.month}`;
+}
+
+/**
+ * WhatsApp send, plus: lead cards from the sheet added to the text, internal IDs taken out,
+ * and (when asked) no repeats: the same text, or lead details exactly as they went before,
+ * to the same person recently comes back as alreadySent instead of going out again.
+ */
+const whatsappWebSend: AppAction = async (p, services) => {
+  let text = toText(p.text);
+  const wanted = leadList(p.leads);
+  let cards: Array<{ name: string; text: string }> = [];
+  if (wanted.length) {
+    const found = await leadCards({ credential: p.cardsCredential, spreadsheetId: p.cardsSpreadsheetId, sheet: p.cardsSheet, timezone: p.timezone }, services, wanted);
+    if (found.problems.length) throw new StepError(`Not sent: ${found.problems.join("; ")}`);
+    cards = found.cards;
+    text = [text.trim(), ...cards.map((c) => c.text)].filter(Boolean).join("\n\n");
+  }
+  text = hideText(text, p.hidePattern);
+  const hours = Math.max(0, toNumber(p.skipIfSentHours ?? 0, "Don't repeat within"));
+  const again = /^(yes|true|1|haan|ha|han)$/i.test(toText(p.sendAgain).trim());
+  const recentSent = services.integrations?.whatsappWeb?.recentSent;
+  const to = toText(p.to).trim();
+  if (hours > 0 && !again && recentSent && to && text.trim()) {
+    const earlier = await recentSent(toText(p.credential), to, hours);
+    const same = earlier.find((e) => sameText(e.text) === sameText(text));
+    const repeats = cards.map((c) => ({ c, at: earlier.find((e) => e.text.includes(c.text))?.at })).filter((x): x is { c: (typeof cards)[number]; at: string } => Boolean(x.at));
+    if (same || repeats.length) {
+      const all = Boolean(same) || repeats.length === cards.length;
+      return {
+        sent: false,
+        alreadySent: true,
+        sentAt: sentTime(same?.at ?? repeats[0]!.at),
+        sameMessage: Boolean(same),
+        leadsAlreadySent: repeats.map((x) => ({ name: x.c.name, sentAt: sentTime(x.at) })),
+        leadsNotSentBefore: cards.filter((c) => !repeats.some((x) => x.c === c)).map((c) => c.name),
+        note: all
+          ? "Not sent again: this person already got exactly this then. Tell the person who asked that you already sent it (when, and which leads) and ask if they want it sent again (then send with sendAgain yes)."
+          : "Not sent: some of these leads' details already went to this person, unchanged. Tell the person who asked which ones went and when, and ask: send all again (sendAgain yes), or only the new ones (leave the others out of leads)?",
+      };
+    }
+  }
+  const base = WHATSAPP_WEB_ACTIONS["app.whatsappWeb.send"]!;
+  const r = (await base({ ...p, text }, services)) as Json;
+  return cards.length ? { ...r, leadsSent: cards.map((c) => c.name) } : r;
+};
+
 export const APP_ACTIONS: Record<string, AppAction> = {
   ...MORE_APP_ACTIONS,
   ...WHATSAPP_WEB_ACTIONS,
+  "app.whatsappWeb.send": whatsappWebSend,
   "app.drive.save": driveSave,
   "app.drive.find": driveFind,
   "app.drive.read": driveRead,

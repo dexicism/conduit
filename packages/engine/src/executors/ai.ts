@@ -445,7 +445,16 @@ export const agentExecutor: Executor = async (ctx) => {
     // The file's media ID goes with the message, so tools can use it now (forward it, put photos in a PDF).
     const attached = await imageBlocks(ctx, p);
     const mediaId = /^[a-f\d]{24}$/i.test(toText(p.image).trim()) ? toText(p.image).trim() : "";
-    const fileNote = mediaId ? `\n[Attached file, media ID ${mediaId}${attached.length ? "" : ": a video, sticker or other file you can't open, but you can forward it"}]` : "";
+    // Say what it is, so a voice note isn't taken for a photo or a PDF.
+    const mime = attached[0]?.type === "image" ? attached[0].mimetype : "";
+    const kind = mime.startsWith("audio/")
+      ? "voice note (what they said is written out above: answer it like a typed message)"
+      : mime === "application/pdf"
+        ? "PDF"
+        : mime.startsWith("image/")
+          ? "photo"
+          : "file";
+    const fileNote = mediaId ? `\n[Attached ${kind}, media ID ${mediaId}${attached.length ? "" : ": a video, sticker or other file you can't open, but you can forward it"}]` : "";
     messages.push({ role: "user", content: [...attached, { type: "text", text: `[${timeNow(ctx.services.now())}] ${prompt}${fileNote}` }] });
 
     // Tools in this turn share one read cache (searching then updating reads a tab once).

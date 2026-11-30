@@ -14,6 +14,7 @@ import {
   listWhatsappWebGroups,
   listWhatsappWebReminders,
   readMediaFile,
+  recentWhatsappWeb,
   scheduleWhatsappWeb,
   sendWhatsappWeb,
   whatsappWebStatus,
@@ -403,6 +404,10 @@ export function createIntegrations(db: Db, cfg: IntegrationsConfig) {
           return listWhatsappWebGroups(db, workspaceId, id);
         },
         readMedia: (id) => readMediaFile(db, workspaceId, id),
+        async recentSent(id, to, hours) {
+          const countryCode = await linkedNumber(id);
+          return recentWhatsappWeb(db, workspaceId, id, to, hours, countryCode);
+        },
         async schedule(id, msg) {
           const countryCode = await linkedNumber(id);
           return scheduleWhatsappWeb(db, workspaceId, id, { ...msg, countryCode });
