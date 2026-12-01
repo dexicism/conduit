@@ -21,6 +21,7 @@ function fakeSheets(tabs: Record<string, string[][]>) {
     if (r.method === "GET" && /\/spreadsheets\/[^/?]+\?fields=/.test(r.url)) return { status: 200, headers: {}, body: { sheets: names.map((title, i) => ({ properties: { sheetId: i, title } })) } };
     if (/\/spreadsheets\/[^/]+:batchUpdate$/.test(r.url)) {
       for (const q of body.requests as Array<Record<string, any>>) {
+        if (q.addSheet) tabs[q.addSheet.properties.title] = [];
         if (q.deleteDimension) tabs[names[q.deleteDimension.range.sheetId]!]!.splice(q.deleteDimension.range.startIndex, 1);
         if (q.repeatCell) {
           const key = `${names[q.repeatCell.range.sheetId]}:${q.repeatCell.range.startRowIndex + 1}`;
@@ -39,20 +40,26 @@ function fakeSheets(tabs: Record<string, string[][]>) {
       }
       return { status: 200, headers: {}, body: {} };
     }
-    const m = /\/values\/([^:?]+)(:append)?/.exec(r.url)!;
+    const m = /\/values\/([^:?]+)(:append|:clear)?/.exec(r.url)!;
     const { tab } = parse(m[1]!);
     const rows = tabs[tab];
     if (!rows) return { status: 400, headers: {}, body: { error: { code: 400, message: `Unable to parse range: ${tab}` } } };
+    if (m[2] === ":clear") {
+      rows.length = 0;
+      return { status: 200, headers: {}, body: {} };
+    }
     if (r.method === "PUT") {
-      // Writes one row; null cells are skipped, like Google does.
+      // Writes the rows from there on; null cells are skipped, like Google does.
       const { col, row } = parse(m[1]!);
-      while (rows.length <= row) rows.push([]);
-      (body.values[0] as Array<string | null>).forEach((v, k) => {
-        if (v !== null) rows[row]![col + k] = v;
+      (body.values as Array<Array<string | null>>).forEach((vals, j) => {
+        while (rows.length <= row + j) rows.push([]);
+        vals.forEach((v, k) => {
+          if (v !== null) rows[row + j]![col + k] = v;
+        });
       });
       return { status: 200, headers: {}, body: { updatedRange: decodeURIComponent(m[1]!) } };
     }
-    if (m[2]) {
+    if (m[2] === ":append") {
       for (const v of body.values as Array<Array<string | null>>) rows.push(v.map((x) => x ?? ""));
       return { status: 200, headers: {}, body: { updates: { updatedRange: `${tab}!A${rows.length}:J${rows.length}` } } };
     }
@@ -562,6 +569,101 @@ describe("follow-ups", () => {
     await step("app.sheets.updateMany", { sheet: "Enquiries", findColumn: "Lead ID", appendColumns: "Notes", changes: "BA-0001 | Notes = lost, price\nBA-0002 | Notes = first note | Status = Contacted" });
     expect(sheets.tabs.Enquiries![1]![2]).toBe("old note | called, site visit Tuesday | quote sent | lost, price");
     expect(sheets.tabs.Enquiries![2]!.slice(2)).toEqual(["first note", "Contacted"]);
+  });
+
+  it("keeps a lead's history: dated notes, its Lead ID and only the new note in the log, newest first, and edits typed into the sheet", async () => {
+    const { sheets, step, later } = setup();
+    sheets.tabs.Enquiries = [["Lead ID", "Owner Name", "Status", "Notes", "Follow-up Due"], ["BA-0001", "Mohan", "New", "first visit", "Due today"], ["BA-0002", "Kiran", "New", "", ""]];
+    sheets.tabs.Activity = [["When", "Who", "Tab", "Row", "Name", "Change", "Lead ID"]];
+    const log = { activitySheet: "Activity", activityBy: "Ravi", stampAppends: true, appendColumns: "Notes", idColumn: "Lead ID" };
+    const update = (leadId: string, columns: Array<{ key: string; value: string }>) =>
+      step("app.sheets.update", { sheet: "Enquiries", findBy: "value", column: "Lead ID", value: leadId, match: "equals", emptyValues: "keep", ...log, columns });
+    await update("BA-0001", [{ key: "Status", value: "Contacted" }, { key: "Notes", value: "called, visit Sunday" }]);
+    expect(sheets.tabs.Enquiries![1]![3]).toBe("first visit | 26-11-26 Ravi: called, visit Sunday");
+    await step("app.sheets.updateMany", { sheet: "Enquiries", findColumn: "Lead ID", ...log, changes: "BA-0002 | Notes = wants AIS windows" });
+    expect(sheets.tabs.Enquiries![2]![3]).toBe("26-11-26 Ravi: wants AIS windows");
+    later(60);
+    await update("BA-0001", [{ key: "Status", value: "Site Visit Done" }]);
+    expect(sheets.tabs.Activity!.slice(1).map((r) => [r[4], r[5], r[6]])).toEqual([
+      ["Mohan", "Status: New -> Contacted; Notes: + 26-11-26 Ravi: called, visit Sunday", "BA-0001"],
+      ["Kiran", "Notes: (empty) -> 26-11-26 Ravi: wants AIS windows", "BA-0002"],
+      ["Mohan", "Status: Contacted -> Site Visit Done", "BA-0001"],
+    ]);
+    // A lead's history, latest first (a long one isn't cut at its oldest part).
+    const hist = await step("app.sheets.find", { sheet: "Activity", column: "Lead ID", value: "BA-0001", match: "equals", newestFirst: true, limit: 1 });
+    expect(hist).toHaveLength(1);
+    expect(hist[0]).toMatchObject({ Change: "Status: Contacted -> Site Visit Done", totalMatches: 2 });
+
+    // Changes typed straight into the sheet go to the log too; the bot's own aren't logged twice, and formula columns are skipped.
+    const track = () => step("app.sheets.trackChanges", { sheet: "Enquiries", keyColumn: "Lead ID", ignoreColumns: "Follow-up Due", activitySheet: "Activity", who: "Typed in the sheet" });
+    later(60);
+    expect(await track()).toEqual([{ started: true, rows: 2, changes: 0 }]);
+    expect(sheets.tabs["Enquiries (last seen)"]![1]).toEqual(sheets.tabs.Enquiries![0]);
+    later(60);
+    sheets.tabs.Enquiries![1]![3] += " | met the son";
+    sheets.tabs.Enquiries![1]![4] = "Overdue by 1 day";
+    await update("BA-0002", [{ key: "Status", value: "Contacted" }]);
+    sheets.tabs.Enquiries!.push(["BA-0003", "Vikas", "New", "", ""]);
+    expect(await track()).toEqual([{ changes: 2, rows: 3, since: expect.stringMatching(/^26-11-26 /) }]);
+    expect(sheets.tabs.Activity!.filter((r) => r[1] === "Typed in the sheet").map((r) => [r[3], r[4], r[5], r[6]])).toEqual([
+      ["2", "Mohan", "Notes: + met the son", "BA-0001"],
+      ["4", "Vikas", "Added in the sheet: Lead ID=BA-0003; Owner Name=Vikas; Status=New", "BA-0003"],
+    ]);
+    // Nothing new: nothing logged.
+    later(60);
+    expect(await track()).toMatchObject([{ changes: 0 }]);
+  });
+
+  it("keeps a note said again on a later day, but not the same note twice in a day", async () => {
+    const { sheets, step, later } = setup();
+    sheets.tabs.Enquiries = [["Lead ID", "Owner Name", "Notes"], ["BA-0001", "Mohan", ""]];
+    const note = (value: string) =>
+      step("app.sheets.update", { sheet: "Enquiries", findBy: "value", column: "Lead ID", value: "BA-0001", match: "equals", appendColumns: "Notes", emptyValues: "keep", stampAppends: true, activityBy: "Ravi", columns: [{ key: "Notes", value }] });
+    await note("Not picking the call");
+    await note("Not picking the call");
+    expect(sheets.tabs.Enquiries![1]![2]).toBe("26-11-26 Ravi: Not picking the call");
+    later(3 * 24 * 60);
+    await note("Not picking the call");
+    expect(sheets.tabs.Enquiries![1]![2]).toBe("26-11-26 Ravi: Not picking the call | 29-11-26 Ravi: Not picking the call");
+  });
+
+  it("knows the bot's own changes by Lead ID when tracking the sheet, even after a row above was removed", async () => {
+    const { sheets, step, later } = setup();
+    sheets.tabs.Enquiries = [["Lead ID", "Owner Name", "Status"], ["BA-0001", "Mohan", "New"], ["BA-0002", "Kiran", "New"]];
+    sheets.tabs.Activity = [["When", "Who", "Tab", "Row", "Name", "Change", "Lead ID"]];
+    const track = () => step("app.sheets.trackChanges", { sheet: "Enquiries", keyColumn: "Lead ID", activitySheet: "Activity", who: "Typed in the sheet" });
+    await track();
+    later(60);
+    await step("app.sheets.update", { sheet: "Enquiries", findBy: "value", column: "Lead ID", value: "BA-0002", match: "equals", emptyValues: "keep", activitySheet: "Activity", activityBy: "Ravi", idColumn: "Lead ID", columns: [{ key: "Status", value: "Contacted" }] });
+    sheets.tabs.Enquiries!.splice(1, 1); // Mohan's row deleted by hand: Kiran moves up from row 3 to row 2
+    expect(await track()).toMatchObject([{ changes: 1 }]);
+    expect(sheets.tabs.Activity!.filter((r) => r[1] === "Typed in the sheet").map((r) => [r[4], r[5], r[6]])).toEqual([["Mohan", "Removed from the sheet (Lead ID BA-0001)", "BA-0001"]]);
+  });
+
+  it("lists new leads nobody has called yet by when they were added, and says the time it ran", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Assigned To", "Status", "Next Follow-up", "Last Contacted", "Last Call Result", "Added On"],
+      ["BA-0001", "Mohan", "Ravi", "New", "27-11-26", "", "", "26-11-26"],
+      ["BA-0002", "Kiran", "Ravi", "New", "26-11-26", "", "", "25-11-26"],
+      ["BA-0003", "Vikas", "Anil", "New", "", "", "Not picking the call", "24-11-26"],
+      ["BA-0004", "Anil", "Anil", "New", "", "", "", "20-11-26"],
+      ["BA-0005", "Sunil", "Ravi", "Contacted", "", "", "", "25-11-26"],
+      ["BA-0006", "Raman", "Ravi", "New", "", "", "", ""],
+    ];
+    const uncalled = async (addedDaysAgo: string) => {
+      const [out] = await step("app.tasks.due", { sheet: "Enquiries", which: "open", output: "summary", timezone: "Asia/Kolkata", closedStatuses: "Won, Lost", onlyStatuses: "New", onlyEmptyColumns: "Last Contacted, Last Call Result", addedDaysAgo });
+      return out as { tasks: Array<{ customer: string }>; byPerson: Record<string, number>; time: string };
+    };
+    const names = (o: { tasks: Array<{ customer: string }> }) => o.tasks.map((t) => t.customer).sort();
+    expect(names(await uncalled("1-3"))).toEqual(["Kiran"]);
+    expect(names(await uncalled("1+"))).toEqual(["Anil", "Kiran"]);
+    expect(names(await uncalled("0"))).toEqual(["Mohan"]);
+    const all = await uncalled("");
+    expect(names(all)).toEqual(["Anil", "Kiran", "Mohan", "Raman"]);
+    expect(all.byPerson).toEqual({ Ravi: 3, Anil: 1 });
+    expect(all.time).toBe("13:30");
+    await expect(uncalled("lately")).rejects.toThrow(/isn't a range of days/);
   });
 
   it("reads a tab once per AI turn, and again after a change", async () => {

@@ -253,16 +253,21 @@ export function asTyped(v: string | null): string | null {
 
 /**
  * "Add to" columns (e.g. Notes): the new text goes after what's there, joined with " | ",
- * so a short update can never wipe the old notes. Text that's already there isn't added twice.
- * Returns null when nothing would change. A stamp ("01-12-26 Ravi: ") goes before the new part only,
- * so each note says when and who; whether it's already there is checked without the stamp.
+ * so a short update can never wipe the old notes. Returns null when nothing would change.
+ * Without a stamp, text that's already there isn't added twice. With a stamp ("01-12-26 Ravi: ",
+ * before the new part only, so each note says when and who), only the same note by the same
+ * person on the same day is a repeat: "Not picking the call" on Monday and again on Thursday are both kept.
  */
 function appendTo(existing: string, added: string, stamp = ""): string | null {
   const old = existing.trim();
   const add = added.trim();
   if (!add) return null;
   if (!old) return `${stamp}${add}`;
-  if (old.includes(add)) return null;
+  if (add === old) return null;
+  if (stamp) {
+    const newest = old.split(" | ").pop()!.trim();
+    if (newest === `${stamp}${add}`.trim()) return null;
+  } else if (old.includes(add)) return null;
   // Given the whole thing (old + new) anyway: keep it as given.
   if (add.startsWith(old)) return add;
   return `${old} | ${stamp}${add}`;
@@ -430,6 +435,7 @@ const sheetsAppend: AppAction = async (p, services) => {
   await logActivity(services, accessToken, id, p, {
     row: rowNum,
     name: nameOf(header, row),
+    key: keyOf(p, header, row),
     change: `Added: ${Object.entries(values).filter(([, v]) => toText(v).trim()).map(([k, v]) => `${k}=${toText(v)}`).join("; ")}`,
   });
   return { updatedRange, row: rowNum, values };
@@ -522,7 +528,7 @@ const sheetsUpdateMany: AppAction = async (p, services) => {
       continue;
     }
     for (const c of real) data.push({ range: sheetRange(p.sheet, `${columnLetter(c.col)}${row}`), values: [[asTyped(c.value)]] });
-    log.push({ row, name: nameOf(header, cells), change: real.map((c) => `${header[c.col]}: ${cells[c.col] || "(empty)"} -> ${c.value || "(empty)"}`).join("; ") });
+    log.push({ row, name: nameOf(header, cells), key: keyOf(p, header, cells), change: real.map((c) => changeText(header[c.col]!, cells[c.col] ?? "", c.value)).join("; ") });
     done.push({ key, row, action: "updated", changed: Object.fromEntries(real.map((c) => [header[c.col]!, c.value])) });
   }
   if (data.length) {
@@ -583,7 +589,7 @@ const sheetsRowAction: AppAction = async (p, services) => {
   const res = await callJson(services, { method: "POST", url: `https://sheets.googleapis.com/v4/spreadsheets/${id}:batchUpdate`, headers: { authorization: `Bearer ${accessToken}` }, body: { requests: [request] } });
   if (res.status >= 400) throw googleError(res, "Google Sheets");
   const name = nameOf(header, cells);
-  await logActivity(services, accessToken, id, p, { row: rowNumber, name, change: what === "delete" ? `Removed the row: ${cells.filter((c) => c.trim()).join(" | ").slice(0, 300)}` : what === "strike" ? "Struck through" : "Strike-through removed" });
+  await logActivity(services, accessToken, id, p, { row: rowNumber, name, key: keyOf(p, header, cells), change: what === "delete" ? `Removed the row: ${cells.filter((c) => c.trim()).join(" | ").slice(0, 300)}` : what === "strike" ? "Struck through" : "Strike-through removed" });
   return { action: what, row: rowNumber, name, ...rowObject(header, cells, rowNumber) };
 };
 
@@ -616,7 +622,7 @@ const sheetsFillEmpty: AppAction = async (p, services) => {
       body: { valueInputOption: "USER_ENTERED", data: targets.map((t, i) => ({ range: sheetRange(p.sheet, `${columnLetter(col)}${t.row}`), values: [[asTyped(values[i]!)]] })) },
     });
     if (res.status >= 400) throw googleError(res, "Google Sheets");
-    await logActivity(services, accessToken, id, p, targets.map((t, i) => ({ row: t.row, name: nameOf(header, t.cells), change: `${header[col]}: (empty) -> ${values[i]}` })));
+    await logActivity(services, accessToken, id, p, targets.map((t, i) => ({ row: t.row, name: nameOf(header, t.cells), key: keyName(p).toLowerCase() === header[col]!.trim().toLowerCase() ? toText(values[i]) : keyOf(p, header, t.cells), change: `${header[col]}: (empty) -> ${values[i]}` })));
   }
   return { filled: targets.length, rows: targets.map((t) => t.row), names: targets.map((t) => nameOf(header, t.cells)), values };
 };
@@ -770,7 +776,10 @@ const sheetsFind: AppAction = async (p, services) => {
         columnIndex(header, column); // throws the helpful "no column named" error
       }
     }
-    for (let i = 0; i < rows.length; i++) {
+    // "newestFirst": from the bottom of the tab up (a log's latest lines first, so a long history isn't cut at its oldest part).
+    const order = rows.map((_, i) => i);
+    if (p.newestFirst === true || toText(p.newestFirst) === "true") order.reverse();
+    for (const i of order) {
       const cells = rows[i]!;
       const hit = anyColumn
         ? how === "notEmpty"
@@ -885,7 +894,7 @@ const sheetsUpdate: AppAction = async (p, services) => {
         if (brokenNew) throw new StepError(`Not saved: ${brokenNew}.`);
         const { row: addedRow } = await addRow(services, accessToken, id, p.sheet, row, idOptions(p, header));
         const added = addedRow ?? NaN;
-        await logActivity(services, accessToken, id, p, { row: Number.isFinite(added) ? added : null, name: nameOf(header, row), change: `Added: ${changes.map((c) => `${header[c.col]}=${c.value}`).join("; ")}` });
+        await logActivity(services, accessToken, id, p, { row: Number.isFinite(added) ? added : null, name: nameOf(header, row), key: keyOf(p, header, row), change: `Added: ${changes.map((c) => `${header[c.col]}=${c.value}`).join("; ")}` });
         return { action: "added", ...rowObject(header, row.map((v) => v ?? ""), Number.isFinite(added) ? added : rows.length + 2) };
       }
       if (p.ifMissing === "skip") return { action: "not_found", row: null };
@@ -927,7 +936,8 @@ const sheetsUpdate: AppAction = async (p, services) => {
   await logActivity(services, accessToken, id, p, {
     row: rowNumber,
     name: nameOf(header, after),
-    change: Object.entries(changed).map(([k, v]) => `${k}: ${v.from || "(empty)"} -> ${v.to || "(empty)"}`).join("; "),
+    key: keyOf(p, header, after),
+    change: Object.entries(changed).map(([k, v]) => changeText(k, v.from, v.to)).join("; "),
   });
   return { action: "updated", changed, ...rowObject(header, after, rowNumber) };
 };
@@ -1426,6 +1436,19 @@ const tasksDue: AppAction = async (p, services) => {
     .map((n) => n.trim())
     .filter(Boolean)
     .map((n) => columnIndex(header, n));
+  // Only rows added so many days ago, by a date column like Added On: "1-3" (yesterday up to 3 days ago), "1+" (yesterday or earlier), "0" (today).
+  const addedRange = /^\s*(\d+)\s*(?:-\s*(\d+)|(\+))?\s*$/.exec(toText(p.addedDaysAgo));
+  if (toText(p.addedDaysAgo).trim() && !addedRange) throw new StepError(`"${toText(p.addedDaysAgo)}" isn't a range of days like 1-3 or 1+`);
+  const addedCol = addedRange ? columnIndex(header, toText(p.addedColumn).trim() || "Added On") : -1;
+  const addedOk = (r: string[]) => {
+    if (!addedRange) return true;
+    const d = dueDay(cell(r, addedCol));
+    if (!d) return false;
+    const ago = dayDiff(today, d);
+    const lo = Number(addedRange[1]);
+    const hi = addedRange[3] ? Infinity : addedRange[2] !== undefined ? Number(addedRange[2]) : lo;
+    return ago >= lo && ago <= hi;
+  };
   const tasks = rows
     .map((r, i) => {
       const due = dueDay(cell(r, col.due));
@@ -1456,6 +1479,7 @@ const tasksDue: AppAction = async (p, services) => {
     .filter((t) => t.what && !closed.has(t.status.toLowerCase()))
     .filter((t) => !only.size || only.has(t.status.toLowerCase()))
     .filter((t) => mustBeEmpty.every((c) => !cell(rows[t.row - 2] ?? [], c)))
+    .filter((t) => addedOk(rows[t.row - 2] ?? []))
     .filter((t) => !who || norm(t.assignedTo ?? "") === who)
     .filter((t) => {
       if (which === "open") return true;
@@ -1511,6 +1535,8 @@ const tasksDue: AppAction = async (p, services) => {
     const lines = full ? tasks.map(leadLine) : tasks.map((t) => `• ${t.assignedTo ?? "Unassigned"}: ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}, ${when(t.overdueDays)}${t.id ? ` [${t.id}]` : ""}${more(t)}`);
     return {
       today,
+      // The time it ran ("18:05"), so an AI step can tell the evening run from the morning one.
+      time: new Intl.DateTimeFormat("en-GB", { timeZone: tz, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(services.now()),
       count: tasks.length,
       overdue: tasks.filter((t) => (t.overdueDays ?? -1) > 0).length,
       dueToday: tasks.filter((t) => t.overdueDays === 0).length,
@@ -1892,7 +1918,21 @@ async function appendByHeader(services: EngineServices, token: string | undefine
  * Writes one line to an activity tab (When, Who, Tab, Row, Name, Change) after a
  * sheet change. Never fails the change itself: a missing tab is just skipped.
  */
-type ActivityEntry = { row: number | null; name: string; change: string };
+type ActivityEntry = { row: number | null; name: string; change: string; key?: string };
+/** The column that names a row for good (Lead ID): kept with each log line, so a lead's history holds even when rows move or names change. */
+function keyName(p: Json): string {
+  return toText(p.idColumn).trim() || toText(p.keyColumn).trim() || "Lead ID";
+}
+function keyOf(p: Json, header: string[], cells: Array<string | null>): string {
+  const want = keyName(p).toLowerCase();
+  const c = header.findIndex((h) => h.trim().toLowerCase() === want);
+  return c >= 0 ? (cells[c] ?? "").trim() : "";
+}
+/** "Notes: old -> new", or just the part added ("Notes: + 01-12-26 Ravi: called") when the new text is the old one with more after it. */
+function changeText(column: string, was: string, is: string): string {
+  if (was && is.startsWith(`${was} | `)) return `${column}: + ${is.slice(was.length + 3)}`;
+  return `${column}: ${was || "(empty)"} -> ${is || "(empty)"}`;
+}
 async function logActivity(services: EngineServices, token: string | undefined, id: string, p: Json, entry: ActivityEntry | ActivityEntry[]) {
   const tab = toText(p.activitySheet).trim();
   const list = (Array.isArray(entry) ? entry : [entry]).filter((e) => e.change);
@@ -1910,6 +1950,8 @@ async function logActivity(services: EngineServices, token: string | undefined, 
         Row: e.row ? String(e.row) : "",
         Name: e.name,
         Change: e.change.slice(0, 1000),
+        // Written only where the log has this column.
+        [keyName(p)]: e.key ?? "",
       })),
     );
   } catch {
@@ -2236,7 +2278,9 @@ const sheetsExportPdf: AppAction = async (p, services) => {
   const found = ((meta.body as { sheets?: Array<{ properties: { sheetId: number; title: string } }> }).sheets ?? []).find((s) => s.properties.title.trim().toLowerCase() === tab.toLowerCase());
   if (!found) throw new StepError(`No tab named "${tab}"`);
   const portrait = toText(p.orientation) === "portrait";
-  const url = `https://docs.google.com/spreadsheets/d/${id}/export?format=pdf&gid=${found.properties.sheetId}&size=A4&portrait=${portrait}&fitw=true&gridlines=false&printtitle=false&sheetnames=false&pagenum=UNDEFINED${exportBounds(toText(p.range))}`;
+  // Fit the width (long tabs run onto more pages), or the whole range onto one page (a dashboard that shouldn't split).
+  const fit = toText(p.fit) === "page" ? "scale=4" : "fitw=true";
+  const url = `https://docs.google.com/spreadsheets/d/${id}/export?format=pdf&gid=${found.properties.sheetId}&size=A4&portrait=${portrait}&${fit}&gridlines=false&printtitle=false&sheetnames=false&pagenum=UNDEFINED${exportBounds(toText(p.range))}`;
   const res = await services.http({ method: "GET", url: integrations(services).apiUrl(url), headers: { ...auth, accept: "application/pdf" }, timeoutMs: 60_000, binary: true });
   if (res.status >= 400) throw googleError(res, "Google Sheets");
   const base64 = toText(res.body);
@@ -2295,18 +2339,22 @@ const sheetsTrackChanges: AppAction = async (p, services) => {
     if (k) before.set(k, { cells, row: i + 2 });
   });
 
-  // What the log already has since the last run: "row|column" (and "row|*" for a row the bot added).
+  // What the log already has since the last run: "id:BA-0016|column" (or "row:12|column" for a line without a Lead ID),
+  // and "…|*" for a row the bot added. By Lead ID first, so a row that moved (one above it removed) still matches.
   const logged = new Set<string>();
   const log = await readTableUncached(services, accessToken, id, logTab, 20_000);
   const lc = (n: string) => log.header.findIndex((h) => h.trim().toLowerCase() === n);
+  const logKey = lc(keyName(p).toLowerCase());
   for (const r of log.rows) {
     if (stampKey(r[lc("when")] ?? "") < since || norm(r[lc("tab")] ?? "") !== norm(tab)) continue;
-    const row = (r[lc("row")] ?? "").trim();
+    const key = logKey >= 0 ? (r[logKey] ?? "").trim() : "";
+    const where = key ? `id:${key}` : `row:${(r[lc("row")] ?? "").trim()}`;
     for (const part of (r[lc("change")] ?? "").split(/;\s+(?=[^;:]{1,40}:)/)) {
       const name = part.split(":")[0]!.trim().toLowerCase();
-      logged.add(`${row}|${name === "added" ? "*" : name}`);
+      logged.add(`${where}|${name === "added" ? "*" : name}`);
     }
   }
+  const wasLogged = (k: string, row: number, column: string) => logged.has(`id:${k}|${column}`) || logged.has(`row:${row}|${column}`);
 
   const nameCol = header.findIndex((h) => /^(owner name|name|customer name|client name)$/i.test(h.trim()));
   const entries: ActivityEntry[] = [];
@@ -2319,26 +2367,26 @@ const sheetsTrackChanges: AppAction = async (p, services) => {
     const name = nameCol >= 0 ? (cells[nameCol] ?? "").trim() : k;
     const old = before.get(k);
     if (!old) {
-      if (logged.has(`${row}|*`)) return;
+      if (wasLogged(k, row, "*")) return;
       const filled = header.map((h, c) => (ignore.has(h.trim().toLowerCase()) || !(cells[c] ?? "").trim() ? "" : `${h}=${cells[c]}`)).filter(Boolean);
-      entries.push({ row, name, change: `Added in the sheet: ${filled.join("; ")}` });
+      entries.push({ row, name, key: k, change: `Added in the sheet: ${filled.join("; ")}` });
       return;
     }
     const diffs: string[] = [];
     header.forEach((h, c) => {
       const lower = h.trim().toLowerCase();
-      if (!lower || ignore.has(lower) || logged.has(`${row}|${lower}`)) return;
+      if (!lower || ignore.has(lower) || wasLogged(k, row, lower)) return;
       const oc = oldHeader.findIndex((x) => x.trim().toLowerCase() === lower);
       const was = oc >= 0 ? (old.cells[oc] ?? "").trim() : "";
       const is = (cells[c] ?? "").trim();
-      if (was !== is) diffs.push(`${h}: ${was || "(empty)"} -> ${is || "(empty)"}`);
+      if (was !== is) diffs.push(changeText(h, was, is));
     });
-    if (diffs.length) entries.push({ row, name, change: diffs.join("; ") });
+    if (diffs.length) entries.push({ row, name, key: k, change: diffs.join("; ") });
   });
   for (const [k, old] of before) {
     if (seen.has(k)) continue;
     const name = nameCol >= 0 ? (old.cells[oldHeader.findIndex((h) => h.trim().toLowerCase() === header[nameCol]!.trim().toLowerCase())] ?? "").trim() : k;
-    entries.push({ row: old.row, name, change: `Removed from the sheet (${header[keyCol]} ${k})` });
+    entries.push({ row: old.row, name, key: k, change: `Removed from the sheet (${header[keyCol]} ${k})` });
   }
   await logActivity(services, accessToken, id, { ...p, sheet: tab, activityBy: toText(p.who).trim() || "Typed in the sheet" }, entries);
   await saveCopy();
