@@ -212,6 +212,8 @@ export const whatsappWebSchedule: NodeDefinition = {
     { kind: "string", name: "when", label: "When", required: true, aiFill: true, placeholder: "tomorrow 9am", description: "2026-11-28 09:00, tomorrow 9am, today 18:30, or in 2 hours." },
     { kind: "string", name: "timezone", label: "Time zone", expression: false, placeholder: "The server's (e.g. Asia/Kolkata)" },
     { kind: "string", name: "createdBy", label: "Set by", placeholder: "${['$input']['person']['name']}" },
+    ...leadCardFields("cards").filter((f) => f.name !== "leads"),
+    hideField(),
   ],
   outputSample: { reminderId: "6b04a1c2e3f4a5b6c7d8e9f0", to: "919876543210@s.whatsapp.net", dueAt: "2026-11-28T03:30:00.000Z", dueLocal: "28 Nov 2026, 09:00", timezone: "Asia/Kolkata" },
 };

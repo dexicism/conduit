@@ -17,6 +17,14 @@ export const leadCardFields = (prefix = ""): ParamField[] => [
       ] as ParamField[])
     : []),
   { kind: "string", name: prefix ? `${prefix}Sheet` : "leadsSheet", label: "Leads tab", expression: false, placeholder: "Enquiries" },
+  {
+    kind: "string",
+    name: "notLeads",
+    label: "Never card these names",
+    expression: false,
+    placeholder: "Team members, e.g. Ravi, Anil",
+    description: "A client named in bold in the text gets their card even without a marker; names here (the team) never do.",
+  },
 ];
 
 /** A pattern taken out of the text before it's sent, e.g. internal IDs. */

@@ -377,11 +377,15 @@ describe("follow-ups", () => {
       to: "+91 98000 00001",
       text: "*Ravi*, two leads need you today.\n1. Mohan wants a site visit.\n[[card BA-0001]]\n2. Kiran is new.   \n[[card BA-0002]]\n\n\n\nMohan again: [[card BA-0001]] and someone unknown [[card BA-9999]]\nThanks!",
     });
-    const kiran = "*Kiran* · 📞 9800000102\n🏷 Kent · New · 👤 not assigned\n📅 Next follow-up: not set\n🕑 Last contacted: not recorded";
+    // Empty fields still get their line, so every card has the same shape.
+    const kiran = "*Kiran* · 📞 9800000102\n🏷 Kent · New · 👤 not assigned\n📅 Next follow-up: not set\n🕑 Last contacted: not recorded\n📝 No notes yet\n🗂 Source: not recorded";
     expect(sent.at(-1)!.text).toBe(`*Ravi*, two leads need you today.\n1. Mohan wants a site visit.\n\n${mohan}\n\n2. Kiran is new.\n\n${kiran}\n\nMohan again:  and someone unknown\nThanks!`);
     // A numbered list: the number starts each card, and a point after | becomes its last line.
     await step("app.whatsappWeb.send", { ...wa, to: "+91 98000 00001", text: "*Ravi*, your list for today:\n1. [[card BA-0001 | Wants a site visit, please fix a day]]\n2. [[card Kiran]]\nThank you!" });
     expect(sent.at(-1)!.text).toBe(`*Ravi*, your list for today:\n\n1. ${mohan}\n👉 Wants a site visit, please fix a day\n\n2. ${kiran}\n\nThank you!`);
+    // A client named in bold without a marker still gets the card under that line; a team member's name never does.
+    await step("app.whatsappWeb.send", { ...wa, to: "+91 98000 00001", text: "*Kiran*, please call *Mohan* today.\n*Due today*\nThanks", notLeads: "Kiran" });
+    expect(sent.at(-1)!.text).toBe(`*Kiran*, please call *Mohan* today.\n\n${mohan}\n\n*Due today*\nThanks`);
     // In a tracked question too; a lead given in leads as well isn't added a second time.
     await step("app.followups.ask", { whatsapp: "w", person: "Ravi", phonesFrom: "Team", about: "Mohan", question: "Ravi, did the visit happen?\n[[card BA-0001]]", leads: "BA-0001", timezone: "Asia/Kolkata" });
     expect(sent.at(-1)!.text).toBe(`Ravi, did the visit happen?\n\n${mohan}`);
@@ -406,7 +410,7 @@ describe("follow-ups", () => {
       "📍 Sector 57, Gurugram",
       "💰 Quote: Rs 1,80,000 · 21-11-26 (5 days ago)",
     ].join("\n");
-    const lost = "*Kiran Sharma* · 📞 9800000102\n🏷 Brio, Architect · Lost · 👤 not assigned\n❌ Lost reason: Price too high";
+    const lost = "*Kiran Sharma* · 📞 9800000102\n🏷 Brio, Architect · Lost · 👤 not assigned\n📅 Next follow-up: none (closed)\n🕑 Last contacted: not recorded\n📝 No notes yet\n📍 Location: not given\n💰 Quote: none yet\n❌ Lost reason: Price too high";
     const wa = { credential: "w", cardsCredential: "g", cardsSpreadsheetId: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", cardsSheet: "Enquiries", timezone: "Asia/Kolkata" };
 
     // A question carries the cards too (and its reminders repeat them).

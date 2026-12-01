@@ -109,7 +109,13 @@ export const excelExecutor: Executor = async (ctx) => {
       const want = toText(p.filterValue).trim().toLowerCase();
       const c = col ? t.header.findIndex((h) => h.toLowerCase() === col.toLowerCase()) : -1;
       if (col && c < 0) throw new StepError(`No column named "${col}". The sheet has: ${t.header.filter(Boolean).join(", ")}`);
-      const keep = t.header.map((h, k) => (h.trim() || t.rows.some((r) => (r[k] ?? "").trim()) ? k : -1)).filter((k) => k >= 0);
+      // Only some columns, in the order given ("Owner Name, Phone No., Status"), when asked; otherwise all of them.
+      const only = toText(p.onlyColumns).split(",").map((n) => n.trim().toLowerCase()).filter(Boolean);
+      const missing = only.filter((n) => !t.header.some((h) => h.trim().toLowerCase() === n));
+      if (missing.length) throw new StepError(`No column named ${missing.map((m) => `"${m}"`).join(", ")}. The sheet has: ${t.header.filter(Boolean).join(", ")}`);
+      const keep = only.length
+        ? only.map((n) => t.header.findIndex((h) => h.trim().toLowerCase() === n))
+        : t.header.map((h, k) => (h.trim() || t.rows.some((r) => (r[k] ?? "").trim()) ? k : -1)).filter((k) => k >= 0);
       header = keep.map((k) => t.header[k] || `Column ${k + 1}`);
       const picked = t.rows
         .map((r, i) => ({ r, sheetRow: i + 2 }))

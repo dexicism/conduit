@@ -101,8 +101,10 @@ function wrap(text: string, font: PDFFont, size: number, width: number): string[
 
 /** A plain list: the columns as they are, nothing added or totalled. */
 function listOf(rows: Array<Record<string, unknown>>) {
-  const header: string[] = [];
-  for (const r of rows) for (const k of Object.keys(r)) if (!header.includes(k)) header.push(k);
+  const all: string[] = [];
+  for (const r of rows) for (const k of Object.keys(r)) if (!all.includes(k)) all.push(k);
+  // A column with nothing in any row only takes room from the others, so it's left out.
+  const header = all.filter((k) => rows.some((r) => String(r[k] ?? "").trim()));
   return { header, body: rows.map((r) => header.map((k) => r[k])), moneyCols: new Set<number>(), total: null as number | null };
 }
 
@@ -140,7 +142,7 @@ export async function buildPdf(input: DocInput): Promise<DocResult> {
   const currency = t(input.currency ?? "").trim();
   const doc = await PDFDocument.create();
   const list = Boolean(input.list);
-  const colCount = input.rows?.length ? new Set(input.rows.flatMap((r) => Object.keys(r))).size : 0;
+  const colCount = input.rows?.length ? new Set(input.rows.flatMap((r) => Object.keys(r).filter((k) => list ? input.rows!.some((x) => String(x[k] ?? "").trim()) : true))).size : 0;
   const PAGE = list && colCount > 5 ? { w: A4.h, h: A4.w } : A4;
   doc.setTitle(t(input.title));
   doc.setProducer("Conduit");
@@ -191,29 +193,58 @@ export async function buildPdf(input: DocInput): Promise<DocResult> {
     const tbl = list ? listOf(input.rows) : tableOf(input.rows);
     total = tbl.total;
     const cols = tbl.header.length;
-    const size = list ? (cols > 10 ? 7 : cols > 7 ? 8 : 9) : 9.5;
-    const lineH = list ? size + 2.5 : 12;
-    let ws: number[];
+    let size = list ? (cols > 10 ? 7 : cols > 7 ? 8 : 9) : 9.5;
+    const pad = list ? 3 : 5;
+    let ws: number[] = [];
     if (list) {
-      // Each column gets room by how long its text usually is (header included), within limits.
-      const est = tbl.header.map((h, i) => {
-        const lens = [String(h).length, ...tbl.body.map((r) => String(r[i] ?? "").length)].sort((a, b) => a - b);
-        return Math.min(40, Math.max(4, lens[Math.floor(lens.length * 0.9)] ?? 4));
-      });
-      const sum = est.reduce((a, b) => a + b, 0);
-      ws = est.map((e) => (e / sum) * width);
+      // Every column is at least as wide as its longest heading word and its usual longest word (a phone
+      // number, a date), so no word is cut in two; what's left goes to the columns with long text (notes).
+      // When even that doesn't fit, the text gets a little smaller first.
+      const words = (v: unknown) => t(v ?? "").split(/\s+/).filter(Boolean);
+      const p90 = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length * 0.9)] ?? 0;
+      const layout = (sz: number) => {
+        // Headings are never cut; a very long word in the rows (an e-mail address) may be, past 90 points.
+        const head = tbl.header.map((h) => Math.max(14, ...words(h).map((w) => bold.widthOfTextAtSize(w, sz))) + 2 * pad + 1);
+        const min = tbl.header.map((h, i) => {
+          const body = p90(tbl.body.map((r) => Math.max(0, ...words(r[i]).map((w) => font.widthOfTextAtSize(w, sz)))));
+          return Math.max(head[i]!, Math.min(90, body) + 2 * pad + 1);
+        });
+        const want = tbl.header.map((h, i) => {
+          const full = p90(tbl.body.map((r) => font.widthOfTextAtSize(t(r[i] ?? ""), sz)));
+          return Math.max(min[i]!, Math.min(full + 2 * pad, 260));
+        });
+        return { head, min, want, sum: min.reduce((a, b) => a + b, 0) };
+      };
+      let l = layout(size);
+      while (l.sum > width && size > 5.5) l = layout((size -= 0.5));
+      if (l.sum > width) {
+        // Still too wide: the rows' columns give way, never below their heading.
+        const headSum = l.head.reduce((a, b) => a + b, 0);
+        const give = l.min.map((m, i) => m - l.head[i]!);
+        const giveSum = give.reduce((a, b) => a + b, 0);
+        ws = headSum < width && giveSum > 0 ? l.head.map((h, i) => h + (give[i]! / giveSum) * (width - headSum)) : l.min.map((m) => (m / l.sum) * width);
+      }
+      else {
+        const extra = l.want.map((w, i) => w - l.min[i]!);
+        const room = width - l.sum;
+        const extraSum = extra.reduce((a, b) => a + b, 0);
+        ws = l.min.map((m, i) => m + (extraSum > 0 ? (extra[i]! / extraSum) * Math.min(room, extraSum) : 0));
+        // Any room still left is shared evenly, so the table spans the page.
+        const used = ws.reduce((a, b) => a + b, 0);
+        ws = ws.map((w) => w + (width - used) / cols);
+      }
     } else {
       // First column gets the most room; the others share the rest.
       const firstW = cols > 1 ? Math.max(width * 0.4, width - (cols - 1) * 85) : width;
       const otherW = cols > 1 ? (width - firstW) / (cols - 1) : 0;
       ws = tbl.header.map((_, i) => (i === 0 ? firstW : otherW));
     }
+    const lineH = list ? size + 2.5 : 12;
     const xs = ws.map((_, i) => M + ws.slice(0, i).reduce((a, b) => a + b, 0));
     const cellText = (v: unknown, i: number) => {
       const n = num(v);
       return tbl.moneyCols.has(i) && n !== null ? money(n, currency) : t(v ?? "");
     };
-    const pad = list ? 3 : 5;
     const drawRow = (cells: string[], isHead: boolean) => {
       const wrapped = cells.map((c, i) => wrap(c, isHead ? bold : font, size, ws[i]! - 2 * pad));
       const h = Math.max(...wrapped.map((w) => w.length)) * lineH + (list ? 7 : 10);

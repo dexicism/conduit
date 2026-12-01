@@ -348,15 +348,27 @@ export async function sendWhatsappWeb(
     error: null,
     createdAt: new Date(),
   });
-  const deadline = Date.now() + (opts.timeoutMs ?? 60_000);
-  while (Date.now() < deadline) {
-    const doc = await c.outbox.findOne({ _id: insertedId }, { projection: { status: 1, result: 1, error: 1 } });
-    if (doc?.status === "sent" && doc.result) return doc.result;
-    if (doc?.status === "failed") throw new Error(`WhatsApp: ${doc.error ?? "sending failed"}`);
-    await new Promise((r) => setTimeout(r, opts.pollMs ?? 400));
+  // The result, a failure (thrown), or null when the time is up.
+  const waitUntil = async (deadline: number) => {
+    while (Date.now() < deadline) {
+      const doc = await c.outbox.findOne({ _id: insertedId }, { projection: { status: 1, result: 1, error: 1 } });
+      if (doc?.status === "sent" && doc.result) return doc.result;
+      if (doc?.status === "failed") throw new Error(`WhatsApp: ${doc.error ?? "sending failed"}`);
+      await new Promise((r) => setTimeout(r, opts.pollMs ?? 400));
+    }
+    return null;
+  };
+  // Busy times (morning lists and questions at once) queue messages up, so allow two minutes.
+  const done = await waitUntil(Date.now() + (opts.timeoutMs ?? 120_000));
+  if (done) return done;
+  // Not picked up yet: it won't go out late after we've reported a failure.
+  const stopped = await c.outbox.updateOne({ _id: insertedId, status: "pending" }, { $set: { status: "failed", error: "timed out" } });
+  if (stopped.modifiedCount === 0) {
+    // Already being sent: wait for it, rather than report a failure that gets it sent a second time.
+    const late = await waitUntil(Date.now() + 90_000);
+    if (late) return late;
+    throw new Error("WhatsApp is still sending this message. Don't send it again: it will arrive.");
   }
-  // Don't let it go out late after we've already reported a failure.
-  await c.outbox.updateOne({ _id: insertedId, status: "pending" }, { $set: { status: "failed", error: "timed out" } });
   throw new Error("WhatsApp didn't send the message in time. Is the phone linked and Conduit's worker running?");
 }
 

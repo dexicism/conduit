@@ -1082,27 +1082,33 @@ export function leadCardText(header: string[], cells: string[], today: string): 
   const status = get("status", "stage");
   const closed = CLOSED_LEAD.test(status);
   lines.push(`*${name}* · 📞 ${phone || "no number"}`);
-  lines.push(join(get("enquiry type", "type") && `🏷 ${get("enquiry type", "type")}`, status || "no status", has("assigned to") ? `👤 ${get("assigned to") || "not assigned"}` : ""));
+  // Every card has the same lines in the same order; an empty field says so ("No notes yet"), so a card
+  // never looks cut short. Lines for columns the tab doesn't have are left out.
+  const typeCol = has("enquiry type", "type");
+  lines.push(join(typeCol ? `🏷 ${get("enquiry type", "type") || "Type not set"}` : "🏷", status || "no status", has("assigned to") ? `👤 ${get("assigned to") || "not assigned"}` : ""));
   const nextCol = find("next follow-up", "next follow up", "next followup", "follow-up date");
-  if (!closed && nextCol >= 0) add("📅", `Next follow-up: ${whenLine(get("next follow-up", "next follow up", "next followup", "follow-up date"), today)}`);
+  if (nextCol >= 0) add("📅", `Next follow-up: ${closed ? "none (closed)" : whenLine(get("next follow-up", "next follow up", "next followup", "follow-up date"), today)}`);
   const last = get("last contacted");
   const call = get("last call result");
   if (last) add("🕑", `Last contacted: ${join(last, call)}`);
   else if (call) add("🕑", `Last call: ${call}`);
-  else if (!closed && has("last contacted")) add("🕑", "Last contacted: not recorded");
-  lines.push(...noteLines(get("notes", "note", "remarks", "remark", "comments")));
-  add("📍", latestPart(get("location / address", "location", "address"), 120));
-  add("🗓", get("meeting / visit") && `Meeting / visit: ${get("meeting / visit")}`);
+  else if (has("last contacted")) add("🕑", "Last contacted: not recorded");
+  const notes = noteLines(get("notes", "note", "remarks", "remark", "comments"));
+  lines.push(...(notes.length ? notes : has("notes", "note", "remarks", "remark", "comments") ? ["📝 No notes yet"] : []));
+  if (has("location / address", "location", "address")) add("📍", latestPart(get("location / address", "location", "address"), 120) || "Location: not given");
+  if (has("meeting / visit")) add("🗓", `Meeting / visit: ${get("meeting / visit") || "none set"}`);
   // An open lead's quote shows how old it is ("21-11-26 (9 days ago)"), so a stale quote stands out.
   const quoteDate = get("quote date");
   const quoteAge = !closed && quoteDate ? dateAge(quoteDate, today) : null;
   const quote = [rupees(get("quote amount")), quoteAge ? `${quoteDate} (${quoteAge})` : quoteDate, get("quote code")].filter(Boolean);
   if (quote.length) add("💰", `Quote: ${quote.join(" · ")}`);
+  else if (has("quote amount", "quote date", "quote code")) add("💰", "Quote: none yet");
   if (get("lost reason") || /^(lost|not interested)$/i.test(status)) add("❌", `Lost reason: ${get("lost reason") || "not recorded"}`);
   add("🤝", get("referred by") && `Referred by: ${get("referred by")}`);
   // Where the lead came from and when it was added; the e-mail if there is one.
   const added = get("added on") ? `added ${get("added on")}${get("added by") ? ` by ${get("added by")}` : ""}` : "";
-  add("🗂", join(get("source") && `Source: ${get("source")}`, added));
+  if (has("source")) add("🗂", join(`Source: ${get("source") || "not recorded"}`, added));
+  else add("🗂", added);
   add("✉️", get("e-mail", "email"));
   return lines.join("\n");
 }
@@ -1118,6 +1124,55 @@ const NUMBERED_MARKER = /^[ \t]*(\d{1,3}[.)])[ \t]*(\[\[\s*card\b[^\]]*\]\])[ \t
 /** Blank lines kept to one, no trailing spaces, so blocks sit apart evenly. */
 function tidySpacing(text: string): string {
   return text.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * A safety net for cards: a client named in bold (*Kapil Sharma*) whose card isn't in the message gets it
+ * right under that line. Only a name that is exactly one lead's name counts, never the names in skip (the
+ * team: a lead can share a team member's name), and each card goes in once.
+ */
+export async function attachMissingCards(
+  text: string,
+  where: { credential: unknown; spreadsheetId: unknown; sheet: unknown; timezone?: unknown },
+  services: EngineServices,
+  skip: string[] = [],
+): Promise<string> {
+  const BOLD = /\*([^*\n]{2,60})\*/g;
+  if (!BOLD.test(text) || !toText(where.spreadsheetId).trim() || !toText(where.credential).trim()) return text;
+  const { accessToken } = await account({ credential: where.credential }, "google", services);
+  const { header, rows } = await readTable(services, accessToken, spreadsheetIdOf(where.spreadsheetId), toText(where.sheet).trim() || "Enquiries");
+  const nameCol = header.findIndex((h) => ["owner name", "name", "customer name", "client name"].includes(h.trim().toLowerCase()));
+  if (nameCol < 0) return text;
+  let tz = toText(where.timezone).trim() || "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+  } catch {
+    tz = "UTC";
+  }
+  const today = todayIn(services.now(), tz);
+  const byName = new Map<string, string[][]>();
+  for (const r of rows) {
+    const n = norm((r[nameCol] ?? "").trim());
+    if (n) byName.set(n, [...(byName.get(n) ?? []), r]);
+  }
+  const skipSet = new Set(skip.map((s) => norm(s)).filter(Boolean));
+  const done = new Set<string>();
+  const out: string[] = [];
+  for (const line of text.split("\n")) {
+    out.push(line);
+    for (const m of line.matchAll(/\*([^*\n]{2,60})\*/g)) {
+      const n = norm(m[1]!.trim());
+      if (done.has(n) || skipSet.has(n)) continue;
+      const hits = byName.get(n);
+      if (!hits || hits.length !== 1) continue;
+      done.add(n);
+      const card = leadCardText(header, hits[0]!, today);
+      // Already there (the card itself, or this line is a card's first line): nothing to add.
+      if (text.includes(card.split("\n")[0]!) || /· 📞/.test(line)) continue;
+      out.push("", card, "");
+    }
+  }
+  return tidySpacing(out.join("\n"));
 }
 
 /**
@@ -2102,6 +2157,8 @@ function whatsappMarkup(text: string): string {
 const whatsappWebSend: AppAction = async (p, services) => {
   const where = { credential: p.cardsCredential, spreadsheetId: p.cardsSpreadsheetId, sheet: p.cardsSheet, timezone: p.timezone };
   let text = (await expandCardMarkers(toText(p.text), where, services)).text;
+  // A client named in bold without a card still gets one (team members' names never do).
+  text = await attachMissingCards(text, where, services, toText(p.notLeads).split(","));
   const wanted = leadList(p.leads);
   let cards: Array<{ name: string; text: string }> = [];
   if (wanted.length) {
@@ -2149,6 +2206,14 @@ const whatsappWebSend: AppAction = async (p, services) => {
   const base = WHATSAPP_WEB_ACTIONS["app.whatsappWeb.send"]!;
   const r = (await base({ ...p, ...file, text }, services)) as Json;
   return cards.length ? { ...r, leadsSent: cards.map((c) => c.name) } : r;
+};
+
+/** A reminder for later: client cards (markers, or a client named in bold) are put in when it's set. */
+const whatsappWebSchedule: AppAction = async (p, services) => {
+  const where = { credential: p.cardsCredential, spreadsheetId: p.cardsSpreadsheetId, sheet: p.cardsSheet, timezone: p.timezone };
+  let text = (await expandCardMarkers(toText(p.text), where, services)).text;
+  text = whatsappMarkup(hideText(await attachMissingCards(text, where, services, toText(p.notLeads).split(",")), p.hidePattern));
+  return WHATSAPP_WEB_ACTIONS["app.whatsappWeb.schedule"]!({ ...p, text }, services);
 };
 
 /** "A1:M71" as the export's zero-based start and end (end not included). */
@@ -2284,6 +2349,7 @@ export const APP_ACTIONS: Record<string, AppAction> = {
   ...MORE_APP_ACTIONS,
   ...WHATSAPP_WEB_ACTIONS,
   "app.whatsappWeb.send": whatsappWebSend,
+  "app.whatsappWeb.schedule": whatsappWebSchedule,
   "app.drive.save": driveSave,
   "app.drive.saveFile": driveSaveFile,
   "app.drive.find": driveFind,

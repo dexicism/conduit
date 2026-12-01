@@ -77,6 +77,7 @@ export const excelNode: NodeDefinition = {
     { kind: "string", name: "sheet", label: "Tab", default: "Sheet1", showIf: { field: "source", equals: ["sheet"] } },
     { kind: "string", name: "filterColumn", label: "Only rows where column", aiFill: true, placeholder: "Assigned To (or empty: any column)", showIf: { field: "source", equals: ["sheet"] } },
     { kind: "string", name: "filterValue", label: "contains", aiFill: true, placeholder: "Ravi (empty = all rows)", showIf: { field: "source", equals: ["sheet"] } },
+    { kind: "string", name: "onlyColumns", label: "Only these columns", aiFill: true, placeholder: "Owner Name, Phone No., Status (empty = all)", showIf: { field: "source", equals: ["sheet"] } },
     {
       kind: "select",
       name: "format",
