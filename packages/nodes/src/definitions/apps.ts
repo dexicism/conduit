@@ -288,6 +288,24 @@ export const sheetsExportPdf: NodeDefinition = {
   outputSample: { fileName: "Dashboard.pdf", mimetype: "application/pdf", base64: "JVBERi0…", bytes: 24705 },
 };
 
+export const sheetsBackup: NodeDefinition = {
+  ...action,
+  type: "app.sheets.backup",
+  name: "Google Sheets: back up to Drive",
+  description: "Saves the whole spreadsheet (every tab) as an Excel file in a Google Drive folder, named with today's date, and keeps only the newest few there (older ones go to Drive's bin).",
+  icon: "Sheet",
+  app: "google",
+  keywords: ["google", "sheets", "backup", "copy", "drive", "excel", "safe"],
+  fields: [
+    credential("google"),
+    { kind: "string", name: "spreadsheetId", label: "Spreadsheet", required: true, placeholder: "Link or ID" },
+    { kind: "string", name: "folderPath", label: "Drive folder", expression: false, placeholder: "Backups (made if missing)" },
+    { kind: "string", name: "fileName", label: "File name", placeholder: "<spreadsheet name> backup (today's date is added)" },
+    { kind: "number", name: "keep", label: "Backups to keep", default: 8, min: 1, max: 100 },
+  ],
+  outputSample: { name: "Leads backup 06-12-26.xlsx", id: "1AbC…", link: "https://drive.google.com/file/d/1AbC…/view", bytes: 182344, folderLink: "https://drive.google.com/drive/folders/1XyZ…", kept: 8, movedToBin: ["Leads backup 11-10-26.xlsx"] },
+};
+
 export const sheetsTrackChanges: NodeDefinition = {
   ...action,
   type: "app.sheets.trackChanges",
@@ -584,8 +602,21 @@ export const tasksDue: NodeDefinition = {
       description: "An empty one is shown as '(empty)', so an AI step can't miss a missing amount or date. Off: empty ones are left out to keep lines short.",
     },
     { kind: "string", name: "onlyEmptyColumns", label: "Only rows where these are empty", expression: false, placeholder: "Last Contacted", description: "Comma separated, e.g. Last Contacted: only leads nobody has called yet." },
-    { kind: "string", name: "addedDaysAgo", label: "Only rows added this many days ago", expression: false, placeholder: "1-3", description: "By the date in the column below: 1-3 = yesterday up to 3 days ago, 1+ = yesterday or earlier, 0 = today. Empty = any day." },
-    { kind: "string", name: "addedColumn", label: "Date added column", expression: false, placeholder: "Added On" },
+    { kind: "string", name: "addedDaysAgo", label: "Only rows added this many days ago", expression: false, placeholder: "1-3", description: "By the date in the column below: 1-3 = yesterday up to 3 days ago, 1+ = yesterday or earlier, 0 = today; several: 90-96, 180-186. Empty = any day." },
+    { kind: "string", name: "addedColumn", label: "Date added column", expression: false, placeholder: "Added On", description: "Several, comma separated (Last Contacted, Added On): the first one with a date counts." },
+    {
+      kind: "string",
+      multiline: true,
+      name: "onlyWhere",
+      label: "Only rows where",
+      expression: false,
+      placeholder: "Lost Reason = Project on hold\nRemarks !~ Lost:",
+      description: "One condition per line, all must hold: = one of (comma separated), != none of, ~ contains, !~ doesn't contain, (empty) for an empty cell. || between two conditions on a line: either will do.",
+    },
+    { kind: "string", name: "changedTo", label: "Only rows whose status changed to", expression: false, placeholder: "Won", description: "By the activity log's lines for each row's ID (\"Status: Negotiation -> Won\"). The day it changed is shown with each row." },
+    { kind: "string", name: "changedDaysAgo", label: "…this many days ago", expression: false, placeholder: "7-13" },
+    { kind: "string", name: "changedColumn", label: "Column that changed", expression: false, placeholder: "Status" },
+    { kind: "string", name: "changesSheet", label: "Activity log tab", expression: false, placeholder: "Activity" },
     { kind: "string", name: "dueColumn", label: "Due date column", expression: false, placeholder: "Found automatically (Due, Next Follow-up…)" },
     { kind: "string", name: "nameColumn", label: "Name column", expression: false, placeholder: "Found automatically (Customer, Owner Name…)" },
     { kind: "string", name: "taskColumn", label: "Task column", expression: false, placeholder: "Found automatically (Task…); can be empty for a leads list" },
@@ -985,6 +1016,15 @@ export const sheetsFillEmpty: NodeDefinition = {
     { kind: "string", name: "value", label: "Fill with", placeholder: "New" },
     { kind: "string", name: "idPrefix", label: "Or number them with IDs starting", expression: false, placeholder: "BA- (gives BA-0162, BA-0163 …)" },
     { kind: "string", name: "whenColumn", label: "Only rows that have a", placeholder: "Owner Name (empty: any filled cell)" },
+    {
+      kind: "string",
+      multiline: true,
+      name: "fillAlso",
+      label: "In those rows, also fill (where empty)",
+      expression: false,
+      placeholder: "Added On = {today}\nAdded By = Typed in the sheet",
+      description: "One per line, Column = value; {today} is today's date. Only the rows filled now, never older ones.",
+    },
     ...activityFields(),
   ],
   outputSample: { filled: 2, rows: [14, 15], names: ["Kiran", "Vikas"] },
@@ -1126,8 +1166,143 @@ export const mapsPlace: NodeDefinition = {
   },
 };
 
+const nearField: ParamField = {
+  kind: "string",
+  name: "near",
+  label: "Usual area",
+  expression: false,
+  placeholder: "Gurugram, Haryana",
+  description: "Searches look here first, so 'Sector 70' finds the one in your city.",
+};
+const mapSourcesField: ParamField = {
+  kind: "string",
+  name: "sources",
+  label: "Where the addresses are",
+  required: true,
+  multiline: true,
+  expression: false,
+  placeholder: "Enquiries: Location / Address\nRaW Scanning Data: House number + Site / Project + Sector + Address | Remarks !~ Lost:",
+  description: "One tab per line: the tab, a colon, the address column (several joined with +). After | conditions a row must meet (separate several with ;).",
+};
+const mapCacheField: ParamField = { kind: "string", name: "cacheSheet", label: "Tab that keeps the places", expression: false, placeholder: "Map points (hidden, made if missing)" };
+
+export const mapsLocateRows: NodeDefinition = {
+  ...action,
+  type: "app.maps.locateRows",
+  name: "Maps: find where each row is",
+  description:
+    "Looks up the addresses in a sheet's rows on the map (OpenStreetMap, free) and keeps them in a hidden tab, a few each run, so 'what's near here' answers at once. Only new addresses, and ones not found a while ago, are looked up. The rows themselves don't change.",
+  icon: "MapPin",
+  app: "google",
+  keywords: ["map", "geocode", "addresses", "nearby", "location", "leads"],
+  fields: [
+    ...sheetFields().filter((f) => f.name !== "sheet"),
+    mapSourcesField,
+    mapCacheField,
+    nearField,
+    { kind: "number", name: "maxSeconds", label: "Time per run (seconds)", default: 40, min: 5, max: 300, description: "The free map service takes about one lookup a second and is shared with live questions: keep runs short." },
+    { kind: "number", name: "retryDays", label: "Try addresses not found again after (days)", default: 30, min: 1, max: 365 },
+  ],
+  outputSample: { looked: 12, found: 10, notFound: 2, left: 30, known: 84, rowsWithAddress: 130 },
+};
+
+export const mapsDistance: NodeDefinition = {
+  ...action,
+  type: "app.maps.distance",
+  name: "Maps: how far",
+  description: "Distance and driving time (without traffic) from one place to another, by road (OpenStreetMap's router, free), with a Google Maps directions link that shows today's traffic. The start can default to your office.",
+  icon: "MapPin",
+  keywords: ["map", "distance", "how far", "km", "route", "directions", "travel", "time"],
+  asTool: { name: "how_far", description: "How far a place is, by road, from the office or another place, with a directions link." },
+  fields: [
+    { kind: "string", name: "to", label: "To", required: true, aiFill: true, placeholder: "A lead's address, a map link or a place" },
+    { kind: "string", name: "from", label: "From", aiFill: true, placeholder: "Empty = the office" },
+    { kind: "string", name: "home", label: "Office location", placeholder: "${['$vars']['OFFICE_LOCATION']}", description: "A Google Maps link or address of the office: used when From is empty." },
+    { kind: "string", name: "homeName", label: "Office called", expression: false, placeholder: "the office" },
+    nearField,
+  ],
+  outputSample: { from: { place: "the office", precision: "exact" }, to: { place: "Sector 70, Gurugram", precision: "area" }, roadKm: 12.4, minutesWithoutTraffic: 21, straightKm: 9.1, directions: "https://www.google.com/maps/dir/?api=1&origin=…" },
+};
+
+export const mapsNearby: NodeDefinition = {
+  ...action,
+  type: "app.maps.nearby",
+  name: "Maps: what's near a place",
+  description:
+    "Lists the sheet's rows (leads, site contacts) near a place, nearest first, with road distance for the ones shown. Uses the places kept by 'Maps: find where each row is'; rows whose place isn't known yet are only counted.",
+  icon: "MapPin",
+  app: "google",
+  keywords: ["map", "nearby", "near", "around", "leads", "route", "visit", "location"],
+  asTool: { name: "whats_nearby", description: "Leads and site contacts near a place or a shared location, nearest first." },
+  fields: [
+    ...sheetFields().filter((f) => f.name !== "sheet"),
+    { kind: "string", name: "place", label: "Near", required: true, aiFill: true, placeholder: "A shared location, map link, address or place" },
+    { kind: "string", name: "radiusKm", label: "Within (km)", aiFill: true, placeholder: "5" },
+    { kind: "number", name: "limit", label: "How many to show", default: 6, min: 1, max: 20 },
+    mapSourcesField,
+    { kind: "string", name: "skipStatuses", label: "Leave out statuses", expression: false, placeholder: "Lost, Not Interested" },
+    mapCacheField,
+    { kind: "string", name: "home", label: "Office location", placeholder: "${['$vars']['OFFICE_LOCATION']}", description: "Used when Near is empty." },
+    nearField,
+  ],
+  outputSample: { center: { place: "Sector 70, Gurugram", precision: "exact" }, radiusKm: 5, total: 3, shown: 3, placeNotKnown: 40, list: [{ tab: "Enquiries", id: "BA-0072", name: "Mohan", status: "Contacted", who: "Ravi", roadKm: 2.4, minutesWithoutTraffic: 6 }] },
+};
+
+const ai = (name: string, label: string, placeholder = "", multiline = false): ParamField => ({ kind: "string", name, label, aiFill: true, placeholder, ...(multiline ? { multiline: true } : {}) });
+
+export const invoiceMake: NodeDefinition = {
+  ...action,
+  type: "app.invoice.make",
+  name: "Invoice or quotation as PDF (GST)",
+  description:
+    "Makes a tax invoice, proforma invoice, quotation, delivery challan, payment receipt or credit note as a PDF, with GST worked out (CGST and SGST in the same state, IGST across states), round-off and the amount in words. Your company details come from a settings tab. A draft has no number; a final one gets the next number of its series for the financial year, is saved to Google Drive and logged. Anything missing comes back as a list to ask for.",
+  icon: "FileText",
+  app: "google",
+  keywords: ["invoice", "bill", "gst", "quotation", "estimate", "proforma", "challan", "receipt", "credit note", "pdf", "tax"],
+  asTool: { name: "make_invoice", description: "Make a GST invoice, proforma invoice, quotation, delivery challan, payment receipt or credit note as a PDF." },
+  fields: [
+    credential("google"),
+    { kind: "string", name: "spreadsheetId", label: "Spreadsheet with the settings and log", required: true, placeholder: "Link or ID" },
+    ai("kind", "Document", "tax invoice, proforma invoice, quotation, delivery challan, payment receipt or credit note"),
+    ai("draft", "Draft?", "yes (no number, not saved) or no (final)"),
+    ai("clientName", "Client name"),
+    ai("clientAddress", "Client address"),
+    ai("clientPhone", "Client phone"),
+    ai("clientGstin", "Client GSTIN"),
+    ai("clientState", "Client state"),
+    ai("shipToName", "Ship to (name)"),
+    ai("shipToAddress", "Ship to (address)"),
+    ai("placeOfSupply", "Place of supply (state)"),
+    ai("items", "Items", "Description | HSN | Qty Unit | Rate | GST% | Disc% (one per line)", true),
+    ai("pricesIncludeGst", "Rates include GST?", "yes or no"),
+    ai("date", "Date", "DD-MM-YY (today if empty)"),
+    ai("dueDate", "Due date"),
+    ai("validTill", "Valid till (quotation)"),
+    ai("reference", "Reference / PO"),
+    ai("notes", "Note on the document", "", true),
+    ai("vehicle", "Vehicle no. (challan)"),
+    ai("reason", "Purpose / reason (challan, credit note)"),
+    ai("against", "Against invoice (credit note, receipt)"),
+    ai("amount", "Amount received (receipt)"),
+    ai("mode", "Paid by (receipt)", "cash, UPI, cheque, bank transfer"),
+    ai("txnRef", "Payment reference (receipt)"),
+    ai("leadId", "Lead ID (for the log)"),
+    { kind: "string", name: "settingsSheet", label: "Settings tab", expression: false, placeholder: "Invoice Settings" },
+    { kind: "string", name: "logSheet", label: "Log tab", expression: false, placeholder: "Invoices" },
+    { kind: "string", name: "madeBy", label: "Made by", placeholder: "${['who']['person']['name']}" },
+    { kind: "credential", name: "sendWith", label: "Send on WhatsApp from", app: "whatsappWeb", description: "Optional. Sends the PDF right away." },
+    { kind: "string", name: "sendTo", label: "Send to", aiFill: true, placeholder: "+919876543210 or a chat id" },
+    { kind: "string", name: "caption", label: "Message with it", multiline: true, aiFill: true },
+  ],
+  outputSample: { made: true, draft: false, number: "INV/26-27/0007", kind: "TAX INVOICE", total: 218300, totalText: "Rs. 2,18,300.00", words: "Rupees Two Lakh Eighteen Thousand Three Hundred Only", link: "https://drive.google.com/file/d/…/view" },
+};
+
 export const APP_ACTION_DEFINITIONS: readonly NodeDefinition[] = [
   mapsPlace,
+  invoiceMake,
+  mapsLocateRows,
+  mapsDistance,
+  mapsNearby,
   sheetsUpdateMany,
   sheetsRowAction,
   sheetsFillEmpty,
@@ -1145,6 +1320,7 @@ export const APP_ACTION_DEFINITIONS: readonly NodeDefinition[] = [
   tasksDue,
   sheetsText,
   sheetsExportPdf,
+  sheetsBackup,
   sheetsTrackChanges,
   followupsAsk,
   followupsRemind,

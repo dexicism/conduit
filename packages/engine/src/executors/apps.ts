@@ -3,7 +3,8 @@ import type { EngineServices, Executor, HttpResponse, IntegrationServices, Item 
 import { StepError, SHARED_MEMORY } from "../types";
 import { parseJsonParam, toNumber, toText } from "../values";
 import { MORE_APP_ACTIONS } from "./apps-more";
-import { mapsPlace } from "./maps";
+import { directionsLink, locateText, mapsPlace, roadFrom, straightKm, type Point } from "./maps";
+import { computeDoc, DOC_KINDS, docKindOf, financialYear, inr, missingFor, nextNumber, parseItems, renderDocPdf, stateOf, type Company, type DocIn, type DocKind } from "../invoice";
 import { WHATSAPP_WEB_ACTIONS } from "./apps-whatsapp-web";
 
 type Json = Record<string, unknown>;
@@ -614,15 +615,46 @@ const sheetsFillEmpty: AppAction = async (p, services) => {
     seen[t.row - 2]![col] = next;
     return next;
   });
+  // Only the rows filled now (new rows getting their ID) can also get other cells filled where empty:
+  // "Added On = {today}" and "Added By = Typed in the sheet". Old rows are never touched.
+  const also = toText(p.fillAlso)
+    .split(/\r?\n|;/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      const m = /^(.+?)=(.*)$/.exec(l);
+      if (!m) throw new StepError(`"${l}" isn't like: Added On = {today}`);
+      const v = m[2]!.trim();
+      return { col: columnIndex(header, m[1]!.trim()), value: /^\{today\}$/i.test(v) ? localStamp(services.now()).slice(0, 8) : v };
+    })
+    .filter((a) => a.col !== col && a.value);
   if (targets.length) {
+    const extra = targets.map((t) => also.filter((a) => !(t.cells[a.col] ?? "").trim()));
     const res = await callJson(services, {
       method: "POST",
       url: `https://sheets.googleapis.com/v4/spreadsheets/${id}/values:batchUpdate`,
       headers: { authorization: `Bearer ${accessToken}` },
-      body: { valueInputOption: "USER_ENTERED", data: targets.map((t, i) => ({ range: sheetRange(p.sheet, `${columnLetter(col)}${t.row}`), values: [[asTyped(values[i]!)]] })) },
+      body: {
+        valueInputOption: "USER_ENTERED",
+        data: targets.flatMap((t, i) => [
+          { range: sheetRange(p.sheet, `${columnLetter(col)}${t.row}`), values: [[asTyped(values[i]!)]] },
+          ...extra[i]!.map((a) => ({ range: sheetRange(p.sheet, `${columnLetter(a.col)}${t.row}`), values: [[asTyped(a.value)]] })),
+        ]),
+      },
     });
     if (res.status >= 400) throw googleError(res, "Google Sheets");
-    await logActivity(services, accessToken, id, p, targets.map((t, i) => ({ row: t.row, name: nameOf(header, t.cells), key: keyName(p).toLowerCase() === header[col]!.trim().toLowerCase() ? toText(values[i]) : keyOf(p, header, t.cells), change: `${header[col]}: (empty) -> ${values[i]}` })));
+    await logActivity(
+      services,
+      accessToken,
+      id,
+      p,
+      targets.map((t, i) => ({
+        row: t.row,
+        name: nameOf(header, t.cells),
+        key: keyName(p).toLowerCase() === header[col]!.trim().toLowerCase() ? toText(values[i]) : keyOf(p, header, t.cells),
+        change: [`${header[col]}: (empty) -> ${values[i]}`, ...extra[i]!.map((a) => `${header[a.col]}: (empty) -> ${a.value}`)].join("; "),
+      })),
+    );
   }
   return { filled: targets.length, rows: targets.map((t) => t.row), names: targets.map((t) => nameOf(header, t.cells)), values };
 };
@@ -1377,6 +1409,86 @@ async function teamPhones(services: EngineServices, token: string | undefined, i
 
 const DEFAULT_CLOSED = "Done, Closed, Completed, Cancelled, Won, Lost";
 
+type DayRange = { lo: number; hi: number };
+
+/** "1-3", "1+", "0" or several ("90-96, 180-186") as day ranges; null when empty. */
+function dayRanges(v: unknown): DayRange[] | null {
+  const s = toText(v).trim();
+  if (!s) return null;
+  return s.split(",").map((part) => {
+    const m = /^\s*(\d+)\s*(?:-\s*(\d+)|(\+))?\s*$/.exec(part);
+    if (!m) throw new StepError(`"${s}" isn't a range of days like 1-3, 1+ or 90-96, 180-186`);
+    const lo = Number(m[1]);
+    return { lo, hi: m[3] ? Infinity : m[2] !== undefined ? Number(m[2]) : lo };
+  });
+}
+
+const inRanges = (days: number, ranges: DayRange[]) => ranges.some((r) => days >= r.lo && days <= r.hi);
+
+type RowCondition = { col: number; op: "=" | "!=" | "~" | "!~"; values: string[] };
+
+/**
+ * Conditions on a row, one per line, all must hold: "Status = Won, Lost" (one of these), "Status != Won",
+ * "Remarks ~ Lost:" (contains), "Remarks !~ Lost:" (doesn't contain), "(empty)" for an empty cell.
+ * "||" between conditions on one line: either will do ("Status = Not required right now || Lost Reason = Project on hold").
+ */
+function rowConditions(text: string, header: string[]): RowCondition[][] {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line) =>
+      line.split("||").map((part) => {
+        const m = /^(.+?)\s*(!~|!=|~|=)\s*(.*)$/.exec(part.trim());
+        if (!m) throw new StepError(`"${part.trim()}" isn't a condition like: Status = Won, or Remarks ~ Lost:`);
+        const op = m[2] as RowCondition["op"];
+        const raw = op === "=" || op === "!=" ? m[3]!.split(",") : [m[3]!];
+        return { col: columnIndex(header, m[1]!.trim()), op, values: raw.map((v) => (v.trim() === "(empty)" ? "" : norm(v))) };
+      }),
+    );
+}
+
+function meetsConditions(conditions: RowCondition[][], cells: string[]): boolean {
+  return conditions.every((any) =>
+    any.some((c) => {
+      const v = norm(cells[c.col] ?? "");
+      if (c.op === "=") return c.values.includes(v);
+      if (c.op === "!=") return !c.values.includes(v);
+      const has = c.values[0] ? v.includes(c.values[0]) : !v;
+      return c.op === "~" ? has : !has;
+    }),
+  );
+}
+
+/**
+ * When each row's column (Status) last changed to one of the values (Won), from the activity log:
+ * lines like "Status: Negotiation -> Won" with the row's ID in the log's ID column. ID -> YYYY-MM-DD.
+ */
+async function changeDays(services: EngineServices, token: string | undefined, id: string, p: Json, header: string[], idCol: number, to: string): Promise<Map<string, string>> {
+  if (idCol < 0) throw new StepError("To see when a row changed, the tab needs an ID column (like Lead ID)");
+  const logTab = toText(p.changesSheet).trim() || "Activity";
+  const log = await readTable(services, token, id, logTab, 20_000);
+  const lc = (n: string) => log.header.findIndex((h) => h.trim().toLowerCase() === n.toLowerCase());
+  const whenC = lc("when");
+  const changeC = lc("change");
+  const keyC = lc(header[idCol]!.trim());
+  if (whenC < 0 || changeC < 0 || keyC < 0) throw new StepError(`The "${logTab}" tab needs When, Change and ${header[idCol]} columns`);
+  const field = norm(toText(p.changedColumn).trim() || "Status");
+  const wanted = new Set(to.split(",").map((v) => norm(v)).filter(Boolean));
+  const out = new Map<string, string>();
+  for (const r of log.rows) {
+    const key = (r[keyC] ?? "").trim();
+    if (!key) continue;
+    for (const part of (r[changeC] ?? "").split(/;\s+(?=[^;:]{1,40}:)/)) {
+      const m = /^\s*([^:]+):\s*.*?->\s*(.*?)\s*$/.exec(part);
+      if (!m || norm(m[1]!) !== field || !wanted.has(norm(m[2]!))) continue;
+      const day = dueDay((r[whenC] ?? "").trim().slice(0, 8));
+      if (day && day > (out.get(key) ?? "")) out.set(key, day);
+    }
+  }
+  return out;
+}
+
 const tasksDue: AppAction = async (p, services) => {
   const { accessToken } = await account(p, "google", services);
   const id = spreadsheetIdOf(p.spreadsheetId);
@@ -1393,7 +1505,9 @@ const tasksDue: AppAction = async (p, services) => {
     customerPhone: find("phone no.", "phone no", "phone number", "mobile", "mobile number", "customer phone", "contact number", "contact"),
     notes: find("notes", "note", "remarks", "remark", "comments", "comment"),
   };
-  if ((col.task < 0 && col.customer < 0) || col.status < 0 || col.due < 0) {
+  // A list of everything open (like a tab of raw contacts) doesn't need a due date column.
+  const which = toText(p.which) || "due";
+  if ((col.task < 0 && col.customer < 0) || col.status < 0 || (col.due < 0 && which !== "open")) {
     throw new StepError(`Couldn't tell which columns hold the task (or name), status and due date. Pick them in the step. The sheet has: ${header.filter(Boolean).join(", ")}`);
   }
   const closed = new Set(
@@ -1417,7 +1531,6 @@ const tasksDue: AppAction = async (p, services) => {
     throw new StepError(`"${tz}" isn't a time zone. Use one like Asia/Kolkata.`);
   }
   const today = todayIn(services.now(), tz);
-  const which = toText(p.which) || "due";
   const ahead = Math.max(0, Math.floor(toNumber(p.daysAhead ?? 0, "Days ahead")));
   const who = norm(toText(p.assignee));
   const cell = (r: string[], c: number) => (c >= 0 ? (r[c] ?? "").trim() : "");
@@ -1436,19 +1549,22 @@ const tasksDue: AppAction = async (p, services) => {
     .map((n) => n.trim())
     .filter(Boolean)
     .map((n) => columnIndex(header, n));
-  // Only rows added so many days ago, by a date column like Added On: "1-3" (yesterday up to 3 days ago), "1+" (yesterday or earlier), "0" (today).
-  const addedRange = /^\s*(\d+)\s*(?:-\s*(\d+)|(\+))?\s*$/.exec(toText(p.addedDaysAgo));
-  if (toText(p.addedDaysAgo).trim() && !addedRange) throw new StepError(`"${toText(p.addedDaysAgo)}" isn't a range of days like 1-3 or 1+`);
-  const addedCol = addedRange ? columnIndex(header, toText(p.addedColumn).trim() || "Added On") : -1;
+  // Only rows added so many days ago, by a date column like Added On: "1-3" (yesterday up to 3 days ago), "1+" (yesterday or earlier), "0" (today),
+  // or several ranges ("90-96, 180-186"). Several columns ("Last Contacted, Added On"): the first one with a date counts.
+  const addedRanges = dayRanges(p.addedDaysAgo);
+  const addedCols = addedRanges ? (toText(p.addedColumn).trim() || "Added On").split(",").map((n) => columnIndex(header, n.trim())) : [];
   const addedOk = (r: string[]) => {
-    if (!addedRange) return true;
-    const d = dueDay(cell(r, addedCol));
-    if (!d) return false;
-    const ago = dayDiff(today, d);
-    const lo = Number(addedRange[1]);
-    const hi = addedRange[3] ? Infinity : addedRange[2] !== undefined ? Number(addedRange[2]) : lo;
-    return ago >= lo && ago <= hi;
+    if (!addedRanges) return true;
+    const d = addedCols.map((c) => dueDay(cell(r, c))).find(Boolean);
+    return d ? inRanges(dayDiff(today, d), addedRanges) : false;
   };
+  // Only rows meeting conditions on other columns ("Lost Reason = Project on hold", "Remarks !~ Lost:").
+  const where = rowConditions(toText(p.onlyWhere), header);
+  // Only leads whose Status changed to a value (Won) so many days ago, by the activity log's lines for their ID.
+  const changedTo = toText(p.changedTo).trim();
+  const changedOn = changedTo ? await changeDays(services, accessToken, id, p, header, col.id, changedTo) : null;
+  const changedRanges = changedTo ? (dayRanges(p.changedDaysAgo) ?? [{ lo: 0, hi: Infinity }]) : null;
+  const changedLabel = `${changedTo.split(",")[0]!.trim()} on`;
   const tasks = rows
     .map((r, i) => {
       const due = dueDay(cell(r, col.due));
@@ -1456,6 +1572,11 @@ const tasksDue: AppAction = async (p, services) => {
       const assignedTo = cell(r, col.assignee) || null;
       const task = cell(r, col.task);
       const customer = cell(r, col.customer) || null;
+      const changed = changedOn?.get(cell(r, col.id)) ?? null;
+      const shown = [
+        ...extra.map((x) => [x.name, cell(r, x.c) || (showEmpty ? "(empty)" : "")]),
+        ...(changed ? [[changedLabel, `${changed.slice(8, 10)}-${changed.slice(5, 7)}-${changed.slice(2, 4)}`]] : []),
+      ].filter(([, v]) => v);
       return {
         row: i + 2,
         id: cell(r, col.id) || null,
@@ -1473,13 +1594,17 @@ const tasksDue: AppAction = async (p, services) => {
         /** Days past due: 0 = due today, negative = still to come, null = no date. */
         overdueDays,
         createdBy: cell(r, col.createdBy) || null,
-        ...(extra.length ? { more: Object.fromEntries(extra.map((x) => [x.name, cell(r, x.c) || (showEmpty ? "(empty)" : "")]).filter(([, v]) => v)) } : {}),
+        ...(extra.length || changed ? { more: Object.fromEntries(shown) } : {}),
+        /** The day the change asked for (changedTo) happened, YYYY-MM-DD. */
+        ...(changedTo ? { changedOn: changed } : {}),
       };
     })
     .filter((t) => t.what && !closed.has(t.status.toLowerCase()))
     .filter((t) => !only.size || only.has(t.status.toLowerCase()))
     .filter((t) => mustBeEmpty.every((c) => !cell(rows[t.row - 2] ?? [], c)))
     .filter((t) => addedOk(rows[t.row - 2] ?? []))
+    .filter((t) => meetsConditions(where, rows[t.row - 2] ?? []))
+    .filter((t) => !changedRanges || (t.changedOn ? inRanges(dayDiff(today, t.changedOn), changedRanges) : false))
     .filter((t) => !who || norm(t.assignedTo ?? "") === who)
     .filter((t) => {
       if (which === "open") return true;
@@ -1495,16 +1620,17 @@ const tasksDue: AppAction = async (p, services) => {
     return age ? `${v} (${age})` : v;
   };
   const more = (t: (typeof tasks)[number]) => ("more" in t && t.more ? Object.entries(t.more).map(([k, v]) => ` · ${k}: ${aged(String(v))}`).join("") : "");
-  const when = (d: number | null) => (d === null ? "no due date" : d > 1 ? `${d} days overdue` : d === 1 ? "1 day overdue" : d === 0 ? "due today" : d === -1 ? "due tomorrow" : `due in ${-d} days`);
+  const when = (d: number | null) =>
+    col.due < 0 ? "" : d === null ? "no due date" : d > 1 ? `${d} days overdue` : d === 1 ? "1 day overdue" : d === 0 ? "due today" : d === -1 ? "due tomorrow" : `due in ${-d} days`;
   const showIds = p.showIds !== false && toText(p.showIds) !== "false";
   const cards = toText(p.layout) === "cards";
   const compactLine = (t: (typeof tasks)[number]) =>
-    `• ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}${t.customerPhone ? `, ${t.customerPhone}` : ""}: ${when(t.overdueDays)}${t.status ? `, ${t.status}` : ""}${showIds && t.id ? ` [${t.id}]` : ""}${more(t)}`;
+    `• ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}${t.customerPhone ? `, ${t.customerPhone}` : ""}: ${[when(t.overdueDays), t.status].filter(Boolean).join(", ")}${showIds && t.id ? ` [${t.id}]` : ""}${more(t)}`;
   // "cards": one small block per task, easy to read on a phone: name and phone, then when and status, then each extra on its own line.
   const cardLine = (t: (typeof tasks)[number]) => {
     const head = `*${t.task || t.customer}*${t.task && t.customer ? ` (${t.customer})` : ""}${t.customerPhone ? ` · 📞 ${t.customerPhone}` : ""}${showIds && t.id ? ` [${t.id}]` : ""}`;
     const extras = "more" in t && t.more ? Object.entries(t.more).map(([k, v]) => `\n   ${cardIcon(k)} ${k}: ${aged(latestPart(String(v)))}`).join("") : "";
-    return `${head}\n   ⏰ ${when(t.overdueDays)}${t.status ? ` · ${t.status}` : ""}${extras}`;
+    return `${head}\n   ⏰ ${[when(t.overdueDays), t.status].filter(Boolean).join(" · ")}${extras}`;
   };
   // "leadCards": the same full card the team gets in every other message about a lead.
   const leadLine = (t: (typeof tasks)[number]) => leadCardText(header, rows[t.row - 2] ?? [], today);
@@ -1525,6 +1651,11 @@ const tasksDue: AppAction = async (p, services) => {
       dueToday: list.filter((t) => t.overdueDays === 0).length,
       today,
       text: [...list.slice(0, max).map(line), ...(list.length > max ? [`…and ${list.length - max} more`] : [])].join(cards || full ? "\n\n" : "\n"),
+      /** The IDs of the tasks in text (at most "most per person"), comma separated: what a message built from this list must show. */
+      ids: list.slice(0, max).map((t) => t.id).filter(Boolean).join(", "),
+      notShown: Math.max(0, list.length - max),
+      /** Only the tasks in text, for a step that rearranges that list. */
+      shownTasks: list.slice(0, max),
       tasks: list,
     }));
     return people.length ? people : { none: true, today };
@@ -1532,7 +1663,9 @@ const tasksDue: AppAction = async (p, services) => {
   if (p.output === "summary") {
     const byPerson: Record<string, number> = {};
     for (const t of tasks) byPerson[t.assignedTo ?? "Unassigned"] = (byPerson[t.assignedTo ?? "Unassigned"] ?? 0) + 1;
-    const lines = full ? tasks.map(leadLine) : tasks.map((t) => `• ${t.assignedTo ?? "Unassigned"}: ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}, ${when(t.overdueDays)}${t.id ? ` [${t.id}]` : ""}${more(t)}`);
+    const lines = full
+      ? tasks.map(leadLine)
+      : tasks.map((t) => `• ${t.assignedTo ?? "Unassigned"}: ${t.task || t.customer}${t.task && t.customer ? ` (${t.customer})` : ""}${when(t.overdueDays) ? `, ${when(t.overdueDays)}` : ""}${t.id ? ` [${t.id}]` : ""}${more(t)}`);
     return {
       today,
       // The time it ran ("18:05"), so an AI step can tell the evening run from the morning one.
@@ -1893,7 +2026,7 @@ export function fromLocalIso(v: string): number | null {
 }
 
 /** Appends one row, filling columns by their header names; other columns stay untouched. */
-async function appendByHeader(services: EngineServices, token: string | undefined, id: string, sheet: unknown, values: Record<string, string> | Array<Record<string, string>>) {
+async function appendByHeader(services: EngineServices, token: string | undefined, id: string, sheet: unknown, values: Record<string, string | number> | Array<Record<string, string | number>>) {
   // RAW: written exactly as given, so times and phone numbers (+91…) aren't turned into dates or numbers.
   const header = await readHeader(services, token, id, sheet);
   const list = Array.isArray(values) ? values : [values];
@@ -2198,7 +2331,21 @@ function whatsappMarkup(text: string): string {
  */
 const whatsappWebSend: AppAction = async (p, services) => {
   const where = { credential: p.cardsCredential, spreadsheetId: p.cardsSpreadsheetId, sheet: p.cardsSheet, timezone: p.timezone };
-  let text = (await expandCardMarkers(toText(p.text), where, services)).text;
+  // A list an AI step rearranged (grouped by area): it must hold a card marker for every expected lead, once each,
+  // and no other lead; otherwise the plain list (fallbackText) goes instead, so nobody's list loses or gains a lead.
+  const expected = leadList(p.expectCards).map(norm);
+  let usedFallback = false;
+  let raw = toText(p.text);
+  if (expected.length) {
+    const marked = [...raw.matchAll(CARD_MARKER)].map((m) => norm(m[1]!.trim()));
+    const ok = marked.length === expected.length && new Set(marked).size === marked.length && marked.every((k) => expected.includes(k));
+    if (!ok) {
+      if (!toText(p.fallbackText).trim()) throw new StepError("Not sent: the message doesn't show exactly the expected leads, and there's no plain list to send instead");
+      raw = toText(p.fallbackText);
+      usedFallback = true;
+    }
+  }
+  let text = (await expandCardMarkers(raw, where, services)).text;
   // A client named in bold without a card still gets one (team members' names never do).
   text = await attachMissingCards(text, where, services, toText(p.notLeads).split(","));
   const wanted = leadList(p.leads);
@@ -2247,7 +2394,7 @@ const whatsappWebSend: AppAction = async (p, services) => {
   }
   const base = WHATSAPP_WEB_ACTIONS["app.whatsappWeb.send"]!;
   const r = (await base({ ...p, ...file, text }, services)) as Json;
-  return cards.length ? { ...r, leadsSent: cards.map((c) => c.name) } : r;
+  return { ...r, ...(cards.length ? { leadsSent: cards.map((c) => c.name) } : {}), ...(usedFallback ? { usedFallback: true } : {}) };
 };
 
 /** A reminder for later: client cards (markers, or a client named in bold) are put in when it's set. */
@@ -2286,6 +2433,69 @@ const sheetsExportPdf: AppAction = async (p, services) => {
   const base64 = toText(res.body);
   const fileName = toText(p.fileName).trim() || `${found.properties.title}.pdf`;
   return { fileName: /\.pdf$/i.test(fileName) ? fileName : `${fileName}.pdf`, mimetype: "application/pdf", base64, bytes: Math.floor((base64.length * 3) / 4) };
+};
+
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+/** Drive's one-request upload takes files up to 5 MB. */
+const MAX_BACKUP = 5 * 1024 * 1024;
+
+/**
+ * The whole spreadsheet as an Excel file (every tab, values and formulas) in a Drive folder, made where
+ * missing: "<name> 06-12-26.xlsx". Only the newest few backups in that folder are kept; older ones go to
+ * Drive's bin (Drive empties it after 30 days), so a mistake can still be undone.
+ */
+const sheetsBackup: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const id = spreadsheetIdOf(p.spreadsheetId);
+  const auth = { authorization: `Bearer ${accessToken}` };
+  const meta = await callJson(services, { method: "GET", url: `https://sheets.googleapis.com/v4/spreadsheets/${id}?fields=properties.title`, headers: auth });
+  if (meta.status >= 400) throw googleError(meta, "Google Sheets");
+  const title = toText((meta.body as { properties?: { title?: string } }).properties?.title).trim() || "Spreadsheet";
+  const res = await services.http({ method: "GET", url: integrations(services).apiUrl(`https://docs.google.com/spreadsheets/d/${id}/export?format=xlsx`), headers: { ...auth, accept: XLSX }, timeoutMs: 120_000, binary: true });
+  if (res.status >= 400) throw googleError(res, "Google Sheets");
+  const base64 = toText(res.body);
+  const size = Math.floor((base64.length * 3) / 4);
+  if (!size) throw new StepError("Google sent back an empty file");
+  if (size > MAX_BACKUP) throw new StepError(`The spreadsheet is ${(size / 1048576).toFixed(1)} MB as an Excel file; backups can be at most 5 MB`);
+  const prefix = (toText(p.fileName).trim() || `${title} backup`).replace(/[\\/]/g, "-").replace(/\.xlsx$/i, "");
+  const name = `${prefix} ${localStamp(services.now()).slice(0, 8)}.xlsx`;
+  const folder = await driveFolderPath(services, accessToken, toText(p.folderPath).trim() || "Backups");
+  const boundary = `conduit${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  const body =
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [folder.id] })}\r\n` +
+    `--${boundary}\r\nContent-Type: ${XLSX}\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64}\r\n--${boundary}--`;
+  const up = await services.http({
+    method: "POST",
+    url: integrations(services).apiUrl("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink"),
+    headers: { ...auth, "content-type": `multipart/related; boundary=${boundary}`, accept: "application/json" },
+    body,
+    timeoutMs: 120_000,
+  });
+  if (up.status >= 400) throw driveFail(up);
+  const saved = up.body as { id: string; name: string; webViewLink?: string };
+  // Keep the newest few: only this app's own backups in that folder (by name), never anything else.
+  const keep = Math.min(100, Math.max(1, Math.floor(toNumber(p.keep ?? 8, "Backups to keep"))));
+  const esc = prefix.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  const qs = new URLSearchParams({ q: `'${folder.id}' in parents and trashed=false and name contains '${esc}'`, orderBy: "createdTime desc", fields: "files(id,name,createdTime)", pageSize: "200" });
+  const list = await callJson(services, { method: "GET", url: `https://www.googleapis.com/drive/v3/files?${qs}`, headers: auth });
+  if (list.status >= 400) throw driveFail(list);
+  const files = ((list.body as { files?: Array<{ id: string; name: string }> }).files ?? []).filter((f) => f.name.startsWith(`${prefix} `) && /\.xlsx$/i.test(f.name));
+  const binned: string[] = [];
+  for (const f of files.slice(keep)) {
+    if (f.id === saved.id) continue;
+    const del = await callJson(services, { method: "PATCH", url: `https://www.googleapis.com/drive/v3/files/${f.id}`, headers: auth, body: { trashed: true } });
+    if (del.status >= 400) throw driveFail(del);
+    binned.push(f.name);
+  }
+  return {
+    name: saved.name,
+    id: saved.id,
+    link: saved.webViewLink ?? `https://drive.google.com/file/d/${saved.id}/view`,
+    bytes: size,
+    folderLink: folder.link,
+    kept: Math.min(files.length, keep),
+    movedToBin: binned,
+  };
 };
 
 /** "30-11-26 21:05" as "2611302105", so log times compare as text. */
@@ -2393,6 +2603,420 @@ const sheetsTrackChanges: AppAction = async (p, services) => {
   return { changes: entries.length, rows: rows.length, since: copy[0]![1] ?? "" };
 };
 
+// ---------------------------------------------------------------------------
+// Invoices, quotations, challans, receipts and credit notes as PDF (GST worked out here, not by the AI)
+// ---------------------------------------------------------------------------
+
+const INVOICE_LOG_HEAD = ["Number", "Type", "Date", "Client", "Lead ID", "Phone", "Client GSTIN", "Place of Supply", "Taxable", "CGST", "SGST", "IGST", "Total", "Status", "Drive Link", "Drive File ID", "Made By", "Notes"];
+/** One invoice number at a time in this process, so two people asking together never get the same number. */
+let numberLock: Promise<unknown> = Promise.resolve();
+
+/** A "Setting | Value" tab as a lookup (case-insensitive setting names). */
+async function settingsOf(services: EngineServices, token: string | undefined, id: string, tab: string): Promise<(k: string) => string> {
+  const { rows } = await readTableUncached(services, token, id, tab, 200);
+  const map = new Map(rows.filter((r) => (r[0] ?? "").trim()).map((r) => [norm(r[0]!), (r[1] ?? "").trim()]));
+  return (k: string) => map.get(norm(k)) ?? "";
+}
+
+/** Uploads a file into a Drive folder (by id); gives back its id and link. */
+async function driveUpload(services: EngineServices, token: string | undefined, folderId: string, name: string, mimetype: string, base64: string): Promise<{ id: string; link: string }> {
+  const boundary = `conduit${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  const body =
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [folderId] })}\r\n` +
+    `--${boundary}\r\nContent-Type: ${mimetype}\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64}\r\n--${boundary}--`;
+  const res = await services.http({
+    method: "POST",
+    url: integrations(services).apiUrl("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink"),
+    headers: { authorization: `Bearer ${token}`, "content-type": `multipart/related; boundary=${boundary}`, accept: "application/json" },
+    body,
+    timeoutMs: 120_000,
+  });
+  if (res.status >= 400) throw driveFail(res);
+  const b = res.body as { id: string; webViewLink?: string };
+  return { id: b.id, link: b.webViewLink ?? `https://drive.google.com/file/d/${b.id}/view` };
+}
+
+/**
+ * A tax invoice, proforma invoice, quotation, delivery challan, payment receipt or credit note as a PDF.
+ * The seller's details come from a settings tab; the lines come from whoever asks ("Description | HSN | Qty Unit |
+ * Rate | GST% | Disc%"), and every amount (taxable value, CGST and SGST or IGST, round-off, words) is worked out here.
+ * A draft has no number and is only sent back. A final one gets the next number of its series for the financial
+ * year, is saved to Drive and logged (one row per document, never removed: a cancelled one is marked so).
+ * Anything missing comes back as a list to ask for, nothing is made.
+ */
+const invoiceMake: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const id = spreadsheetIdOf(p.spreadsheetId);
+  const kind: DocKind | null = docKindOf(toText(p.kind));
+  if (!kind) throw new StepError("Which document: tax invoice, proforma invoice, quotation, delivery challan, payment receipt or credit note?");
+  const info = DOC_KINDS[kind];
+  const draft = !/^(no|false|final|0)$/i.test(toText(p.draft).trim());
+  const s = await settingsOf(services, accessToken, id, toText(p.settingsSheet).trim() || "Invoice Settings");
+  const companyState = stateOf(s("State") || s("GSTIN"));
+  const company: Company = {
+    name: s("Company Name"),
+    address: [s("Address"), s("City and PIN")].filter(Boolean).join(", "),
+    stateCode: companyState?.code ?? "",
+    gstin: s("GSTIN") || undefined,
+    pan: s("PAN") || undefined,
+    phone: s("Phone") || undefined,
+    email: s("Email") || undefined,
+    website: s("Website") || undefined,
+    bank: { name: s("Bank Name"), holder: s("Account Name"), account: s("Account Number"), ifsc: s("IFSC"), branch: s("Branch") },
+    upi: s("UPI ID") || undefined,
+    signatory: s("Signatory") || undefined,
+    terms: Object.fromEntries((Object.keys(DOC_KINDS) as DocKind[]).map((k) => [k, s(`Terms: ${DOC_KINDS[k].title.toLowerCase()}`)])),
+  };
+  if (!company.name || !company.stateCode) throw new StepError("Fill in Company Name and State (or GSTIN) in the Invoice Settings tab first");
+  if (!draft && (kind === "tax-invoice" || kind === "credit-note") && !/^yes$/i.test(s("Allow final tax invoices"))) {
+    throw new StepError(
+      "Final tax invoices and credit notes are switched off (Invoice Settings: Allow final tax invoices = NO) until the owner confirms the numbering with the accountant. A draft or a proforma invoice can be made.",
+    );
+  }
+  const today = localStamp(services.now()).slice(0, 8);
+  const party = (pre: string) => ({ name: toText(p[`${pre}Name`]).trim(), address: toText(p[`${pre}Address`]).trim(), phone: toText(p[`${pre}Phone`]).trim(), gstin: toText(p[`${pre}Gstin`]).trim().toUpperCase(), state: toText(p[`${pre}State`]).trim() });
+  const shipTo = party("shipTo");
+  const amount = toText(p.amount).replace(/[,₹\s]|rs\.?/gi, "");
+  const doc: DocIn = {
+    kind,
+    number: null,
+    date: toText(p.date).trim() || today,
+    dueDate: toText(p.dueDate).trim() || undefined,
+    reference: toText(p.reference).trim() || undefined,
+    billTo: party("client"),
+    shipTo: shipTo.name ? shipTo : null,
+    placeOfSupply: toText(p.placeOfSupply).trim() || undefined,
+    items: parseItems(toText(p.items)),
+    pricesIncludeGst: /^(yes|true|inclusive|incl)/i.test(toText(p.pricesIncludeGst).trim()),
+    notes: toText(p.notes).trim() || undefined,
+    validTill: toText(p.validTill).trim() || undefined,
+    vehicle: toText(p.vehicle).trim() || undefined,
+    reason: toText(p.reason).trim() || undefined,
+    against: toText(p.against).trim() || undefined,
+    amount: amount && Number.isFinite(Number(amount)) ? Number(amount) : null,
+    mode: toText(p.mode).trim() || undefined,
+    txnRef: toText(p.txnRef).trim() || undefined,
+  };
+  const missing = missingFor(doc);
+  if (missing.length) {
+    return { made: false, missing, note: `Not made yet. Still needed for the ${info.title.toLowerCase()}: ${missing.join("; ")}. Ask for all of it in one message.` };
+  }
+  const totals = computeDoc(doc, company);
+  // The logo, when the settings give one (a link to a PNG or JPG); a logo that can't be fetched is left out.
+  const logoUrl = s("Logo URL");
+  if (logoUrl) {
+    try {
+      const r = await services.http({ method: "GET", url: logoUrl, headers: { accept: "image/png,image/jpeg" }, timeoutMs: 15_000, binary: true });
+      const b64 = toText(r.body);
+      if (r.status < 400 && b64) company.logo = { bytes: Buffer.from(b64, "base64"), type: b64.startsWith("iVBOR") ? "png" : "jpg" };
+    } catch {
+      company.logo = null;
+    }
+  }
+  const client = doc.billTo.name.replace(/[\\/:*?"<>|]+/g, "-").slice(0, 60);
+  const send = async (file: { base64: string; fileName: string }, caption: string) => {
+    const to = toText(p.sendTo).trim();
+    const cred = toText(p.sendWith).trim();
+    if (!to || !cred) return null;
+    const w = integrations(services).whatsappWeb;
+    if (!w) throw new StepError("WhatsApp (linked phone) isn't available on this server");
+    const r = await w.send(cred, { to, text: caption, file: { base64: file.base64, mimetype: "application/pdf", fileName: file.fileName } });
+    return { messageId: r.messageId, chatId: r.chatId };
+  };
+  const summary = {
+    kind: info.title,
+    date: doc.date,
+    client: doc.billTo.name,
+    taxable: totals.taxable,
+    cgst: totals.cgst,
+    sgst: totals.sgst,
+    igst: totals.igst,
+    roundOff: totals.roundOff,
+    total: totals.total,
+    totalText: `Rs. ${inr(totals.total)}`,
+    words: totals.words,
+    placeOfSupply: totals.place ? `${totals.place.name} (${totals.place.code})` : null,
+    interState: totals.interState,
+  };
+  if (draft) {
+    const pdf = await renderDocPdf(doc, company, totals, { draft: true });
+    const fileName = `DRAFT ${info.title.toLowerCase()} ${client}.pdf`;
+    const sent = await send({ base64: pdf.base64, fileName }, toText(p.caption) || `DRAFT ${info.title.toLowerCase()} for ${doc.billTo.name}: Rs. ${inr(totals.total)}. Check it; reply ok to make it final.`);
+    return { made: true, draft: true, number: null, fileName, pages: pdf.pages, ...summary, ...(sent ? { sent } : { base64: pdf.base64 }) };
+  }
+  // Final: one number at a time. The log row goes in last, so a failure before it uses up no number.
+  const logTab = toText(p.logSheet).trim() || "Invoices";
+  const run = async () => {
+    const auth = { authorization: `Bearer ${accessToken}` };
+    const got = await callJson(services, { method: "GET", url: sheetsUrl(id, sheetRange(logTab, "A1:A20000")), headers: auth });
+    if (got.status === 400 && /Unable to parse range/i.test(JSON.stringify(got.body))) {
+      const add = await callJson(services, { method: "POST", url: `https://sheets.googleapis.com/v4/spreadsheets/${id}:batchUpdate`, headers: auth, body: { requests: [{ addSheet: { properties: { title: logTab } } }] } });
+      if (add.status >= 400) throw googleError(add, "Google Sheets");
+      const put = await callJson(services, { method: "PUT", url: sheetsUrl(id, sheetRange(logTab, "A1"), "?valueInputOption=RAW"), headers: auth, body: { values: [INVOICE_LOG_HEAD] } });
+      if (put.status >= 400) throw googleError(put, "Google Sheets");
+    } else if (got.status >= 400) throw googleError(got, "Google Sheets");
+    const existing = (((got.body as { values?: unknown[][] })?.values ?? []).slice(1)).map((r) => toText(r[0]).trim()).filter(Boolean);
+    const prefix = s("Number Prefix") || "INV";
+    const number = nextNumber(prefix, kind, doc.date, existing);
+    doc.number = number;
+    const pdf = await renderDocPdf(doc, company, totals, { draft: false });
+    const fileName = `${number.replace(/\//g, "-")} ${client}.pdf`;
+    const folder = await driveFolderPath(services, accessToken, `${s("Drive Folder") || "Invoices"}/${financialYear(doc.date)}`);
+    const saved = await driveUpload(services, accessToken, folder.id, fileName, "application/pdf", pdf.base64);
+    await appendByHeader(services, accessToken, id, logTab, {
+      Number: number,
+      Type: info.title,
+      Date: doc.date,
+      Client: doc.billTo.name,
+      "Lead ID": toText(p.leadId).trim(),
+      Phone: doc.billTo.phone ?? "",
+      "Client GSTIN": doc.billTo.gstin ?? "",
+      "Place of Supply": summary.placeOfSupply ?? "",
+      // Numbers, not text, so the log adds up in the sheet.
+      Taxable: totals.taxable,
+      CGST: totals.cgst,
+      SGST: totals.sgst,
+      IGST: totals.igst,
+      Total: totals.total,
+      Status: "Issued",
+      "Drive Link": saved.link,
+      "Drive File ID": saved.id,
+      "Made By": toText(p.madeBy).trim(),
+      Notes: doc.notes ?? "",
+    });
+    return { number, pdf, fileName, saved };
+  };
+  const done = numberLock.then(run, run);
+  numberLock = done.catch(() => undefined);
+  const { number, pdf, fileName, saved } = await done;
+  const sent = await send({ base64: pdf.base64, fileName }, toText(p.caption) || `${info.title} ${number} for ${doc.billTo.name}: Rs. ${inr(totals.total)}`);
+  return { made: true, draft: false, number, fileName, pages: pdf.pages, link: saved.link, fileId: saved.id, ...summary, ...(sent ? { sent } : {}) };
+};
+
+// ---------------------------------------------------------------------------
+// Places of the rows (leads, site contacts) on the map: kept in a hidden tab, then "what's near here" and "how far"
+// ---------------------------------------------------------------------------
+
+const MAP_HEAD = ["Address", "Latitude", "Longitude", "Precision", "Found As", "Checked On"];
+type MapEntry = { point: Point | null; precision: string; foundAs: string; checked: string };
+
+/**
+ * Where each tab's rows are: "Enquiries: Location / Address", or several columns joined
+ * ("RaW Scanning Data: House number + Site / Project + Sector + Address"), and after " | " conditions
+ * a row must meet to count ("Remarks !~ Lost:"). One per line.
+ */
+function mapSources(v: unknown): Array<{ tab: string; columns: string[]; where: string }> {
+  return toText(v)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      const m = /^(.+?):\s*(.+?)(?:\s+\|\s+(.+))?$/.exec(l);
+      if (!m) throw new StepError(`"${l}" isn't like: Enquiries: Location / Address`);
+      return { tab: m[1]!.trim(), columns: m[2]!.split("+").map((c) => c.trim()).filter(Boolean), where: (m[3] ?? "").split(";").map((x) => x.trim()).filter(Boolean).join("\n") };
+    });
+}
+
+function addressOf(header: string[], cells: string[], columns: string[]): string {
+  const parts = columns.map((c) => (cells[columnIndex(header, c)] ?? "").trim()).filter(Boolean);
+  return [...new Set(parts)].join(", ");
+}
+
+/** The kept places (hidden tab, made when missing): normalised address -> where it is (null point = not found). Latest line wins. */
+async function mapCache(services: EngineServices, token: string | undefined, id: string, tab: string): Promise<Map<string, MapEntry>> {
+  const auth = { authorization: `Bearer ${token}` };
+  const got = await callJson(services, { method: "GET", url: sheetsUrl(id, sheetRange(tab, "A1:F20000")), headers: auth });
+  if (got.status === 400 && /Unable to parse range/i.test(JSON.stringify(got.body))) {
+    const add = await callJson(services, { method: "POST", url: `https://sheets.googleapis.com/v4/spreadsheets/${id}:batchUpdate`, headers: auth, body: { requests: [{ addSheet: { properties: { title: tab, hidden: true } } }] } });
+    if (add.status >= 400) throw googleError(add, "Google Sheets");
+    const put = await callJson(services, { method: "PUT", url: sheetsUrl(id, sheetRange(tab, "A1"), "?valueInputOption=RAW"), headers: auth, body: { values: [MAP_HEAD] } });
+    if (put.status >= 400) throw googleError(put, "Google Sheets");
+    return new Map();
+  }
+  if (got.status >= 400) throw googleError(got, "Google Sheets");
+  const out = new Map<string, MapEntry>();
+  for (const r of ((got.body as { values?: unknown[][] }).values ?? []).slice(1)) {
+    const [addr, lat, lng, precision, foundAs, checked] = r.map((x) => toText(x).trim());
+    if (!addr) continue;
+    const point = lat && lng && Number.isFinite(Number(lat)) && Number.isFinite(Number(lng)) ? { lat: Number(lat), lng: Number(lng) } : null;
+    out.set(norm(addr), { point, precision: precision ?? "", foundAs: foundAs ?? "", checked: checked ?? "" });
+  }
+  return out;
+}
+
+/**
+ * Looks up where the rows' addresses are and keeps them in a hidden tab, a few each run (the free map service
+ * takes about one lookup a second, and the live assistant shares it): only addresses not looked up yet, and ones
+ * not found that many days ago. Nothing in the tabs themselves changes.
+ */
+const mapsLocateRows: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const id = spreadsheetIdOf(p.spreadsheetId);
+  const sources = mapSources(p.sources);
+  if (!sources.length) throw new StepError("Say which tab and column hold the addresses, e.g. Enquiries: Location / Address");
+  const cacheTab = toText(p.cacheSheet).trim() || "Map points";
+  const near = toText(p.near).trim();
+  const retryDays = Math.max(1, Math.floor(toNumber(p.retryDays ?? 30, "Try again after")));
+  const budgetMs = Math.min(300, Math.max(5, toNumber(p.maxSeconds ?? 40, "Time per run"))) * 1000;
+  const cache = await mapCache(services, accessToken, id, cacheTab);
+  const today = todayIn(services.now(), "UTC");
+  const todo: string[] = [];
+  const seen = new Set<string>();
+  let rowsWithAddress = 0;
+  for (const s of sources) {
+    const { header, rows } = await readTable(services, accessToken, id, s.tab);
+    for (const cells of rows) {
+      const addr = addressOf(header, cells, s.columns);
+      if (!addr) continue;
+      rowsWithAddress++;
+      const key = norm(addr);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const e = cache.get(key);
+      const checked = e ? dueDay(e.checked) : null;
+      if (!e || (!e.point && (!checked || dayDiff(today, checked) >= retryDays))) todo.push(addr);
+    }
+  }
+  const started = Date.now();
+  const lines: string[][] = [];
+  let stopped: string | null = null;
+  for (const addr of todo) {
+    if (Date.now() - started > budgetMs) break;
+    try {
+      const hit = await locateText(services, addr, near, true);
+      const day = localStamp(services.now()).slice(0, 8);
+      lines.push(hit ? [addr, String(hit.point.lat), String(hit.point.lng), hit.precision, hit.label, day] : [addr, "", "", "not found", "", day]);
+    } catch (err) {
+      stopped = (err as Error).message; // the map service is busy: the rest waits for the next run
+      break;
+    }
+  }
+  if (lines.length) {
+    const res = await callJson(services, { method: "POST", url: sheetsUrl(id, sheetRange(cacheTab, "A1"), ":append?valueInputOption=RAW&insertDataOption=INSERT_ROWS"), headers: { authorization: `Bearer ${accessToken}` }, body: { values: lines } });
+    if (res.status >= 400) throw googleError(res, "Google Sheets");
+  }
+  return {
+    looked: lines.length,
+    found: lines.filter((l) => l[1]).length,
+    notFound: lines.filter((l) => !l[1]).length,
+    left: todo.length - lines.length,
+    known: [...cache.values()].filter((e) => e.point).length + lines.filter((l) => l[1]).length,
+    rowsWithAddress,
+    ...(stopped ? { stopped } : {}),
+  };
+};
+
+/** "from the office" and the like, or a place, link or coordinates: the point, or a step error saying what's missing. */
+async function pointOf(services: EngineServices, text: string, near: string, what: string): Promise<{ point: Point; precision: string; label: string }> {
+  const hit = await locateText(services, text, near, true);
+  if (!hit) throw new StepError(`Couldn't find ${what} ("${text}") on the map. Ask for a Google Maps link or the sector and city.`);
+  return hit;
+}
+
+const roundKm = (km: number) => (km < 10 ? Math.round(km * 10) / 10 : Math.round(km));
+
+/** How far from one place (the office when empty) to another, by road, with a Google Maps link for today's traffic. */
+const mapsDistance: AppAction = async (p, services) => {
+  const near = toText(p.near).trim();
+  const homeName = toText(p.homeName).trim() || "the office";
+  const fromText = toText(p.from).trim();
+  const home = toText(p.home).trim();
+  if (!fromText && !home) throw new StepError(`${homeName}'s location isn't set yet. Ask the owner for its Google Maps pin.`);
+  const toTextValue = toText(p.to).trim();
+  if (!toTextValue) throw new StepError("Where to? Give a place, address or map link");
+  const from = await pointOf(services, fromText || home, near, fromText ? "the starting place" : homeName);
+  const to = await pointOf(services, toTextValue, near, "that place");
+  const line = straightKm(from.point, to.point);
+  const [road] = await roadFrom(services, from.point, [to.point]);
+  return {
+    from: { place: fromText ? from.label : homeName, precision: from.precision },
+    to: { place: to.label, precision: to.precision },
+    ...(road ? { roadKm: road.km, minutesWithoutTraffic: road.minutes } : {}),
+    straightKm: roundKm(line),
+    directions: directionsLink(from.point, to.point),
+    note: road
+      ? "Road distance and time without traffic; the directions link shows today's traffic."
+      : "The route service didn't answer: only the straight-line distance is known; the directions link has the road route.",
+    ...(to.precision === "area" || from.precision === "area" ? { about: "Only the area was found, not the exact building: the distance is approximate." } : {}),
+  };
+};
+
+/**
+ * What's near a place: rows (open leads, site contacts) whose kept place is within the radius, nearest first,
+ * with road km for the ones shown. Rows whose place isn't known yet are only counted.
+ */
+const mapsNearby: AppAction = async (p, services) => {
+  const { accessToken } = await account(p, "google", services);
+  const id = spreadsheetIdOf(p.spreadsheetId);
+  const near = toText(p.near).trim();
+  const where = toText(p.place).trim() || toText(p.home).trim();
+  if (!where) throw new StepError("Near where? Give a place, an address, a map link or a shared location");
+  const center = await pointOf(services, where, near, toText(p.place).trim() ? "that place" : "the office");
+  const radius = Math.min(100, Math.max(0.2, toNumber(toText(p.radiusKm).trim() || 5, "Within (km)")));
+  const limit = Math.min(20, Math.max(1, Math.floor(toNumber(p.limit ?? 6, "How many"))));
+  const skip = new Set(toText(p.skipStatuses).split(",").map((s) => norm(s)).filter(Boolean));
+  const cache = await mapCache(services, accessToken, id, toText(p.cacheSheet).trim() || "Map points");
+  type Hit = { tab: string; id: string | null; name: string; status: string; who: string | null; what: string; km: number; precision: string; point: Point };
+  const hits: Hit[] = [];
+  let unknown = 0;
+  for (const s of mapSources(p.sources)) {
+    const { header, rows } = await readTable(services, accessToken, id, s.tab);
+    const conditions = rowConditions(s.where, header);
+    const c = (...names: string[]) => header.findIndex((h) => names.includes(h.trim().toLowerCase()));
+    const idC = c("lead id", "id");
+    const nameC = c("owner name", "name", "customer name", "client name");
+    const statusC = c("status");
+    const whoC = c("assigned to", "added by");
+    const roleC = c("designation", "role", "enquiry type");
+    const siteC = c("site / project", "site stage");
+    for (const cells of rows) {
+      const name = (cells[nameC] ?? "").trim();
+      const addr = addressOf(header, cells, s.columns);
+      if (!name && !addr) continue;
+      const status = statusC >= 0 ? (cells[statusC] ?? "").trim() : "";
+      if (skip.has(norm(status)) || !meetsConditions(conditions, cells)) continue;
+      const e = addr ? cache.get(norm(addr)) : undefined;
+      if (!e?.point) {
+        unknown++;
+        continue;
+      }
+      const km = straightKm(center.point, e.point);
+      if (km > radius) continue;
+      const what = [roleC >= 0 ? cells[roleC] : "", siteC >= 0 ? cells[siteC] : ""].map((x) => (x ?? "").trim()).filter(Boolean).join(" · ");
+      hits.push({ tab: s.tab, id: idC >= 0 ? (cells[idC] ?? "").trim() || null : null, name: name || addr, status, who: whoC >= 0 ? (cells[whoC] ?? "").trim() || null : null, what, km, precision: e.precision, point: e.point });
+    }
+  }
+  hits.sort((a, b) => a.km - b.km);
+  const shown = hits.slice(0, limit);
+  const road = await roadFrom(services, center.point, shown.map((h) => h.point));
+  const list = shown.map((h, i) => ({
+    tab: h.tab,
+    id: h.id,
+    name: h.name,
+    status: h.status || null,
+    who: h.who,
+    about: h.what || null,
+    straightKm: roundKm(h.km),
+    ...(road[i] ? { roadKm: road[i]!.km, minutesWithoutTraffic: road[i]!.minutes } : {}),
+    placeIs: h.precision === "exact" ? "exact" : "area only",
+    directions: directionsLink(center.point, h.point),
+  }));
+  const dist = (x: (typeof list)[number]) => ("roadKm" in x ? `${x.roadKm} km by road, about ${x.minutesWithoutTraffic} min without traffic` : `${x.straightKm} km as the crow flies`);
+  return {
+    center: { place: center.label, precision: center.precision },
+    radiusKm: radius,
+    total: hits.length,
+    shown: list.length,
+    placeNotKnown: unknown,
+    list,
+    text: list.length
+      ? list
+          .map((x) => `• ${x.tab}: ${x.name}${x.id ? ` [${x.id}]` : ""}${x.status ? ` · ${x.status}` : ""}${x.who ? ` · ${x.who}` : ""}${x.about ? ` · ${x.about}` : ""} · ${dist(x)}${x.placeIs === "exact" ? "" : " (area only)"}`)
+          .join("\n")
+      : `Nothing within ${radius} km.`,
+  };
+};
+
 export const APP_ACTIONS: Record<string, AppAction> = {
   ...MORE_APP_ACTIONS,
   ...WHATSAPP_WEB_ACTIONS,
@@ -2410,6 +3034,7 @@ export const APP_ACTIONS: Record<string, AppAction> = {
   "app.sheets.append": sheetsAppend,
   "app.sheets.text": sheetsText,
   "app.sheets.exportPdf": sheetsExportPdf,
+  "app.sheets.backup": sheetsBackup,
   "app.sheets.trackChanges": sheetsTrackChanges,
   "app.followups.ask": followupAsk,
   "app.followups.remind": followupRemind,
@@ -2426,6 +3051,10 @@ export const APP_ACTIONS: Record<string, AppAction> = {
   "app.postgres.query": postgresQuery,
   "app.smtp.send": smtpSend,
   "app.maps.place": mapsPlace,
+  "app.maps.locateRows": mapsLocateRows,
+  "app.invoice.make": invoiceMake,
+  "app.maps.distance": mapsDistance,
+  "app.maps.nearby": mapsNearby,
 };
 
 /** Runs the action once per input item; list results become one item each. */

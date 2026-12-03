@@ -666,6 +666,350 @@ describe("follow-ups", () => {
     await expect(uncalled("lately")).rejects.toThrow(/isn't a range of days/);
   });
 
+  it("gives a lead typed into the sheet its Added On and Added By with its ID, never older rows", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Status", "Added On", "Added By"],
+      ["BA-0001", "Mohan", "New", "", ""],
+      ["", "Kiran", "", "", ""],
+      ["", "Vikas", "", "20-11-26", "Ravi"],
+      ["", "", "", "", ""],
+    ];
+    const [out] = await step("app.sheets.fillEmpty", {
+      sheet: "Enquiries",
+      column: "Lead ID",
+      idPrefix: "BA-",
+      whenColumn: "Owner Name",
+      fillAlso: "Added On = {today}\nAdded By = Typed in the sheet",
+      activitySheet: "Activity",
+      activityBy: "Foxy (new Lead ID)",
+    });
+    expect(out).toMatchObject({ filled: 2, values: ["BA-0002", "BA-0003"] });
+    expect(sheets.tabs.Enquiries!.slice(1, 4)).toEqual([
+      ["BA-0001", "Mohan", "New", "", ""],
+      ["BA-0002", "Kiran", "", "26-11-26", "Typed in the sheet"],
+      ["BA-0003", "Vikas", "", "20-11-26", "Ravi"],
+    ]);
+    expect(sheets.tabs.Activity!.slice(1).map((r) => r[5])).toEqual(["Lead ID: (empty) -> BA-0002; Added On: (empty) -> 26-11-26; Added By: (empty) -> Typed in the sheet", "Lead ID: (empty) -> BA-0003"]);
+    await expect(step("app.sheets.fillEmpty", { sheet: "Enquiries", column: "Lead ID", idPrefix: "BA-", fillAlso: "Added On" })).rejects.toThrow(/isn't like/);
+  });
+
+  it("lists rows by conditions on other columns, by several day ranges or date columns, and from a tab with no due dates", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Assigned To", "Status", "Next Follow-up", "Lost Reason", "Last Contacted", "Added On"],
+      ["BA-0001", "Mohan", "Ravi", "Not required right now", "", "", "26-08-26", ""],
+      ["BA-0002", "Kiran", "Ravi", "Lost", "", "Project on hold", "", "24-08-26"],
+      ["BA-0003", "Vikas", "Anil", "Lost", "", "Price too high", "26-08-26", ""],
+      ["BA-0004", "Anil", "Anil", "Not required right now", "", "", "20-11-26", ""],
+      ["BA-0005", "Sunil", "Ravi", "Won", "", "", "26-08-26", ""],
+    ];
+    const paused = async (addedDaysAgo: string) => {
+      const [out] = await step("app.tasks.due", {
+        sheet: "Enquiries",
+        which: "open",
+        output: "summary",
+        timezone: "Asia/Kolkata",
+        closedStatuses: "Won, Not Interested",
+        onlyStatuses: "Not required right now, Lost",
+        onlyWhere: "Status = Not required right now || Lost Reason = Project on hold",
+        addedDaysAgo,
+        addedColumn: "Last Contacted, Added On",
+      });
+      return ((out as { tasks: Array<{ customer: string }> }).tasks ?? []).map((t) => t.customer).sort();
+    };
+    expect(await paused("90-96")).toEqual(["Kiran", "Mohan"]);
+    expect(await paused("1-5, 90-91")).toEqual([]);
+    expect(await paused("6, 92")).toEqual(["Anil", "Mohan"]);
+    await expect(step("app.tasks.due", { sheet: "Enquiries", which: "open", output: "summary", onlyWhere: "Lost Reason" })).rejects.toThrow(/isn't a condition/);
+
+    // Raw site contacts: no due date column, the person is Added By, struck-off and already-moved ones left out.
+    sheets.tabs.Scanning = [
+      ["Name", "Mobile number", "Status", "Remarks", "Added By", "In Enquiries", "Visited On", "Site Stage"],
+      ["Mohan", "9800000101", "New", "", "Ravi", "", "10-11-26", "Structure"],
+      ["Kiran", "9800000102", "New", "Lost: not interested (01-11-26)", "Ravi", "", "", ""],
+      ["Vikas", "9800000103", "New", "", "", "Yes", "", ""],
+      ["Anil", "9800000104", "Not interested", "", "", "", "", ""],
+      ["Sunil", "9800000105", "Trying to reach owner", "call the watchman", "", "", "", ""],
+    ];
+    const [scan] = await step("app.tasks.due", {
+      sheet: "Scanning",
+      which: "open",
+      output: "summary",
+      timezone: "Asia/Kolkata",
+      closedStatuses: "Not interested, Moved to Enquiries",
+      onlyWhere: "Remarks !~ Lost:",
+      onlyEmptyColumns: "In Enquiries",
+      assigneeColumn: "Added By",
+      extraColumns: "Mobile number, Visited On, Site Stage",
+    });
+    expect(scan).toMatchObject({ count: 2, byPerson: { Ravi: 1, Unassigned: 1 } });
+    expect((scan as { text: string }).text).toBe(
+      "2 tasks:\n• Ravi: Mohan · Mobile number: 9800000101 · Visited On: 10-11-26 (16 days ago) · Site Stage: Structure\n• Unassigned: Sunil · Mobile number: 9800000105",
+    );
+  });
+
+  it("lists leads won a week ago (or a while ago) by the activity log, and says the day", async () => {
+    const { sheets, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Assigned To", "Status", "Next Follow-up", "Enquiry Type"],
+      ["BA-0001", "Mohan", "Ravi", "Won", "", "Kent"],
+      ["BA-0002", "Kiran", "Ravi", "Won", "", "AIS"],
+      ["BA-0003", "Vikas", "Anil", "Won", "", "AIS"],
+      ["BA-0004", "Anil", "Ravi", "Lost", "", "AIS"],
+    ];
+    sheets.tabs.Activity = [
+      ["When", "Who", "Tab", "Row", "Name", "Change", "Lead ID"],
+      ["27-10-26 10:00", "Ravi", "Enquiries", "4", "Vikas", "Status: Negotiation -> Won", "BA-0003"],
+      ["17-11-26 11:00", "Ravi", "Enquiries", "2", "Mohan", "Status: Negotiation -> Won; Notes: + 17-11-26 Ravi: paid in full", "BA-0001"],
+      ["18-11-26 09:00", "Ravi", "Enquiries", "5", "Anil", "Status: Negotiation -> Won", "BA-0004"],
+      ["19-11-26 12:00", "Typed in the sheet", "Enquiries", "3", "Kiran", "Status: Quotation Sent -> Won", "BA-0002"],
+      ["20-11-26 12:00", "Ravi", "Enquiries", "3", "Kiran", "Notes: + happy with the fitting", "BA-0002"],
+    ];
+    const won = async (changedDaysAgo: string, onlyWhere = "") => {
+      const [out] = await step("app.tasks.due", {
+        sheet: "Enquiries",
+        which: "open",
+        output: "summary",
+        timezone: "Asia/Kolkata",
+        closedStatuses: "Lost, Not Interested",
+        onlyStatuses: "Won",
+        changedTo: "Won",
+        changedDaysAgo,
+        onlyWhere,
+        extraColumns: "Enquiry Type",
+      });
+      return out as { tasks: Array<{ customer: string; more?: Record<string, string> }>; text: string };
+    };
+    const week = await won("7-13");
+    expect(week.tasks.map((t) => t.customer).sort()).toEqual(["Kiran", "Mohan"]);
+    expect(week.tasks.find((t) => t.customer === "Mohan")!.more).toEqual({ "Enquiry Type": "Kent", "Won on": "17-11-26" });
+    expect(week.text).toContain("Mohan, no due date [BA-0001] · Enquiry Type: Kent · Won on: 17-11-26 (9 days ago)");
+    expect((await won("7-13, 28-32", "Enquiry Type ~ ais")).tasks.map((t) => t.customer).sort()).toEqual(["Kiran", "Vikas"]);
+    expect((await won("182-188", "Enquiry Type ~ kent")).tasks).toEqual([]);
+  });
+
+  it("sends the plain list instead when a list an AI put together misses a lead, repeats one or adds one", async () => {
+    const { sheets, sent, step } = setup();
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Phone No.", "Status", "Location / Address"],
+      ["BA-0001", "Mohan", "9800000101", "Contacted", "Sector 4, Sohna"],
+      ["BA-0002", "Kiran", "9800000102", "New", "DLF Phase 2"],
+      ["BA-0003", "Vikas", "9800000103", "New", ""],
+    ];
+    const wa = { credential: "w", to: "+91 98000 00001", cardsCredential: "g", cardsSpreadsheetId: "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", cardsSheet: "Enquiries", timezone: "Asia/Kolkata", expectCards: "BA-0001, BA-0002", fallbackText: "PLAIN LIST" };
+    const [good] = await step("app.whatsappWeb.send", { ...wa, text: "📍 *Sohna*\n[[card BA-0001]]\n\n📍 *DLF Phase 2*\n[[card BA-0002]]" });
+    expect(good).not.toHaveProperty("usedFallback");
+    expect(sent.at(-1)!.text).toMatch(/^📍 \*Sohna\*\n\n\*Mohan\* · 📞 9800000101[\s\S]*📍 \*DLF Phase 2\*\n\n\*Kiran\*/);
+    for (const text of ["[[card BA-0001]]", "[[card BA-0001]]\n[[card BA-0002]]\n[[card BA-0001]]", "[[card BA-0001]]\n[[card BA-0002]]\n[[card BA-0003]]", ""]) {
+      const [out] = await step("app.whatsappWeb.send", { ...wa, text });
+      expect(out).toMatchObject({ usedFallback: true });
+      expect(sent.at(-1)!.text).toBe("PLAIN LIST");
+    }
+  });
+
+  /** A pretend map service (one known place) and road router (1.3 × the straight line, 36 km/h), around the fake sheets. */
+  function withMaps(services: EngineServices, sheetsHttp: EngineServices["http"], opts: { routerDown?: boolean } = {}) {
+    const calls = { geocode: 0, route: 0 };
+    services.http = vi.fn(async (r: HttpRequest) => {
+      if (r.url.includes("nominatim.openstreetmap.org")) {
+        calls.geocode++;
+        const q = decodeURIComponent(/[?&]q=([^&]*)/.exec(r.url)?.[1] ?? "").replace(/\+/g, " ");
+        const body = /testville market/i.test(q)
+          ? [{ lat: "28.4000", lon: "77.3000", display_name: "Testville Market, Sohna, Gurugram, Haryana, India", address: { suburb: "Testville", city: "Sohna" } }]
+          : [];
+        return { status: 200, headers: {}, body };
+      }
+      if (r.url.includes("router.project-osrm.org")) {
+        calls.route++;
+        if (opts.routerDown) return { status: 503, headers: {}, body: "busy" };
+        const pts = /driving\/([^?]+)/.exec(r.url)![1]!.split(";").map((x) => x.split(",").map(Number) as [number, number]);
+        const m = pts.map(([lng, lat]) => {
+          const [lng0, lat0] = pts[0]!;
+          const rad = (d: number) => (d * Math.PI) / 180;
+          const h = Math.sin(rad(lat - lat0) / 2) ** 2 + Math.cos(rad(lat0)) * Math.cos(rad(lat)) * Math.sin(rad(lng - lng0) / 2) ** 2;
+          return 2 * 6371000 * Math.asin(Math.sqrt(h)) * 1.3;
+        });
+        return { status: 200, headers: {}, body: { code: "Ok", distances: [m], durations: [m.map((x) => x / 10)] } };
+      }
+      return sheetsHttp(r);
+    });
+    return calls;
+  }
+
+  it("keeps where each lead and site contact is, then lists what's near a place, nearest first, with road distance", { timeout: 20_000 }, async () => {
+    const { sheets, services, step } = setup();
+    const calls = withMaps(services, sheets.http);
+    sheets.tabs.Enquiries = [
+      ["Lead ID", "Owner Name", "Status", "Assigned To", "Location / Address", "Enquiry Type"],
+      ["BA-0001", "Mohan", "Contacted", "Ravi", "Sector 4, Sohna | https://maps.google.com/?q=28.2500,77.0600", "AIS"],
+      ["BA-0002", "Kiran", "New", "Ravi", "28.2600, 77.0700", "Kent"],
+      ["BA-0003", "Vikas", "Lost", "Anil", "28.2510, 77.0610", "AIS"],
+      ["BA-0004", "Anil", "New", "Anil", "Testville Market, Sohna", "AIS"],
+      ["BA-0005", "Sunil", "New", "Ravi", "will meet on Sunday", "AIS"],
+      ["BA-0006", "Raman", "New", "Ravi", "", "AIS"],
+    ];
+    sheets.tabs.Scanning = [
+      ["Name", "Designation", "Status", "Remarks", "Site / Project", "Sector", "Address"],
+      ["Raja", "Site Supervisor", "New", "", "Green Villas", "", "28.2520, 77.0620"],
+      ["Sujeet", "Watchman", "New", "Lost: not interested (01-11-26)", "", "", "28.2501, 77.0601"],
+    ];
+    const sources = "Enquiries: Location / Address\nScanning: Site / Project + Sector + Address | Remarks !~ Lost:";
+    const [first] = await step("app.maps.locateRows", { sources, cacheSheet: "Map points", near: "", maxSeconds: 30 });
+    expect(first).toMatchObject({ looked: 7, found: 6, notFound: 1, left: 0, rowsWithAddress: 7 });
+    expect(calls.geocode).toBe(1); // coordinates and map links need no lookup, and a note with no sector, town or PIN isn't looked up
+    expect(sheets.tabs["Map points"]!.map((r) => [r[0], r[3]])).toEqual([
+      ["Address", "Precision"],
+      ["Sector 4, Sohna | https://maps.google.com/?q=28.2500,77.0600", "exact"],
+      ["28.2600, 77.0700", "exact"],
+      ["28.2510, 77.0610", "exact"],
+      ["Testville Market, Sohna", "exact"],
+      ["will meet on Sunday", "not found"],
+      ["Green Villas, 28.2520, 77.0620", "exact"],
+      ["28.2501, 77.0601", "exact"],
+    ]);
+    const [again] = await step("app.maps.locateRows", { sources, cacheSheet: "Map points", near: "" });
+    expect(again).toMatchObject({ looked: 0, left: 0, known: 6 });
+
+    const nearby = async (extra: Record<string, unknown> = {}) =>
+      (await step("app.maps.nearby", { sources, cacheSheet: "Map points", near: "", skipStatuses: "Lost, Not Interested", place: "28.2500, 77.0600", radiusKm: "5", limit: 2, ...extra }))[0] as Record<string, any>;
+    const out = await nearby();
+    expect(out).toMatchObject({ radiusKm: 5, total: 3, shown: 2, placeNotKnown: 2 });
+    expect(out.list.map((x: { name: string }) => x.name)).toEqual(["Mohan", "Raja"]);
+    expect(out.text).toBe(
+      "• Enquiries: Mohan [BA-0001] · Contacted · Ravi · AIS · 0 km by road, about 1 min without traffic\n• Scanning: Raja · New · Site Supervisor · Green Villas · 0.4 km by road, about 1 min without traffic",
+    );
+    expect(out.list[1].directions).toBe("https://www.google.com/maps/dir/?api=1&origin=28.25,77.06&destination=28.252,77.062&travelmode=driving");
+    expect((await nearby({ radiusKm: "100", limit: 10 })).total).toBe(4);
+    expect((await nearby({ place: "somewhere nobody knows" }).catch((e: Error) => e.message))).toMatch(/Couldn't find that place/);
+  });
+
+  it("won't place a lead by a bare name, in a town its address doesn't name, or far from the usual area", { timeout: 30_000 }, async () => {
+    const { services } = setup();
+    const asked: string[] = [];
+    services.http = vi.fn(async (r: HttpRequest) => {
+      const q = decodeURIComponent(/[?&]q=([^&]*)/.exec(r.url)?.[1] ?? "").replace(/\+/g, " ").toLowerCase();
+      const bounded = r.url.includes("bounded=1");
+      asked.push(`${q}${bounded ? " (inside the box)" : ""}`);
+      const hit = (name: string, lat: number, lon: number) => [{ lat: String(lat), lon: String(lon), display_name: name, address: {} }];
+      let body: unknown[] = [];
+      if (q === "testtown, haryana") body = [{ lat: "28.45", lon: "77.05", display_name: "Testtown", boundingbox: ["28.35", "28.55", "76.95", "77.15"] }];
+      else if (q === "panipat") body = bounded ? hit("Panipat Chowk, Central, Delhi, India", 28.64, 77.22) : hit("Panipat, Haryana, India", 29.39, 76.97);
+      else if (q.includes("jaipur")) body = hit("Malviya Nagar, Jaipur, Rajasthan, India", 26.85, 75.81);
+      else if (q.includes("aft")) body = hit("Aft Street, Mudaliarpet, Puducherry, India", 11.93, 79.81);
+      return { status: 200, headers: {}, body };
+    });
+    const { findPlace } = await import("./executors/maps");
+    const near = "Testtown, Haryana";
+    expect(await findPlace(services, "aft", near, true)).toBeNull(); // no sector, town or PIN: not even looked up
+    expect(asked.some((a) => a.includes("aft"))).toBe(false);
+    expect((await findPlace(services, "aft", near))?.place.city ?? null).toBeNull(); // live find_place still searches (and shows what it found)
+    const panipat = await findPlace(services, "Panipat", near, true);
+    expect(panipat?.place.address).toBe("Panipat, Haryana, India"); // the Delhi shop inside the box is refused: the address says Panipat
+    expect(await findPlace(services, "Plot 5, Malviya Nagar, Jaipur", near, true)).toBeNull(); // the right town, but 230 km away
+  });
+
+  it("says how far a place is from the office by road, and falls back to a straight line when the router is down", { timeout: 20_000 }, async () => {
+    const { sheets, services, step } = setup();
+    withMaps(services, sheets.http);
+    await expect(step("app.maps.distance", { to: "28.2600, 77.0700", homeName: "the office" })).rejects.toThrow(/the office's location isn't set yet/);
+    const [out] = await step("app.maps.distance", { to: "28.2600, 77.0700", home: "https://maps.google.com/?q=28.2400,77.0500" });
+    expect(out).toMatchObject({ from: { place: "the office", precision: "exact" }, roadKm: 3.9, minutesWithoutTraffic: 6, straightKm: 3 });
+    expect(out!.directions).toContain("origin=28.24,77.05&destination=28.26,77.07");
+    withMaps(services, sheets.http, { routerDown: true });
+    const [down] = await step("app.maps.distance", { to: "28.3600, 77.1700", from: "28.3400, 77.1500" });
+    expect(down).not.toHaveProperty("roadKm");
+    expect(down).toMatchObject({ from: { place: "28.3400, 77.1500" }, straightKm: 3, note: expect.stringMatching(/only the straight-line distance/) });
+  });
+
+  it("makes invoices: asks for what's missing, sends drafts back, and numbers, saves and logs final ones", { timeout: 20_000 }, async () => {
+    const { sheets, services, sent, step } = setup();
+    sheets.tabs["Invoice Settings"] = [
+      ["Setting", "Value"],
+      ["Company Name", "Test Traders"],
+      ["Address", "Shop 4, Main Road"],
+      ["City and PIN", "Sohna 122103"],
+      ["State", "Haryana"],
+      ["GSTIN", "06ABCDE1234F1Z5"],
+      ["Number Prefix", "TT"],
+      ["Drive Folder", "TT Invoices"],
+      ["Allow final tax invoices", "NO"],
+      ["Terms: tax invoice", "Goods once sold are not taken back."],
+    ];
+    const uploads: string[] = [];
+    const sheetsHttp = services.http;
+    services.http = vi.fn(async (r: HttpRequest) => {
+      if (r.url.includes("/drive/v3/files?") && r.method === "GET") return { status: 200, headers: {}, body: { files: [] } };
+      if (r.url.endsWith("/drive/v3/files?fields=id,name")) return { status: 200, headers: {}, body: { id: `F${uploads.length}`, name: "folder" } };
+      if (r.url.includes("/upload/drive/v3/files")) {
+        uploads.push(/"name":"([^"]+)"/.exec(String(r.body))![1]!);
+        return { status: 200, headers: {}, body: { id: `D${uploads.length}`, webViewLink: `https://drive.google.com/file/d/D${uploads.length}/view` } };
+      }
+      return sheetsHttp(r);
+    });
+    const base = { kind: "tax invoice", clientName: "Mohan", clientAddress: "House 12, Sector 4, Sohna, Gurugram", items: "Sliding window | 7610 | 2 Nos | 18500 | 18", sendWith: "w", sendTo: "+91 98000 00001", madeBy: "Ravi", date: "26-11-26" };
+    // Missing GST rate and HSN: nothing is made, and everything missing is listed.
+    const [missing] = await step("app.invoice.make", { ...base, items: "Sliding window | | 2 Nos | 18500 |" });
+    expect(missing).toMatchObject({ made: false, missing: ["the GST rate in %", "the HSN/SAC code"] });
+    // A draft: no number, sent back to the chat, nothing logged.
+    const [draft] = await step("app.invoice.make", { ...base, draft: "yes" });
+    expect(draft).toMatchObject({ made: true, draft: true, number: null, total: 43660, totalText: "Rs. 43,660.00", cgst: 3330, sgst: 3330 });
+    expect(sent.at(-1)!.text).toMatch(/^DRAFT tax invoice for Mohan: Rs\. 43,660\.00/);
+    expect(sheets.tabs.Invoices).toBeUndefined();
+    // Final tax invoices are switched off until the owner confirms the numbering.
+    await expect(step("app.invoice.make", { ...base, draft: "no" })).rejects.toThrow(/switched off/);
+    // A final proforma: the first number of its series, saved to Drive and logged; the next one counts on.
+    const [pi] = await step("app.invoice.make", { ...base, kind: "proforma", draft: "no", leadId: "BA-0001" });
+    expect(pi).toMatchObject({ made: true, draft: false, number: "TT/PI/26-27/0001", link: "https://drive.google.com/file/d/D1/view" });
+    expect(uploads).toEqual(["TT-PI-26-27-0001 Mohan.pdf"]);
+    expect(sheets.tabs.Invoices![0]).toEqual(["Number", "Type", "Date", "Client", "Lead ID", "Phone", "Client GSTIN", "Place of Supply", "Taxable", "CGST", "SGST", "IGST", "Total", "Status", "Drive Link", "Drive File ID", "Made By", "Notes"]);
+    expect(sheets.tabs.Invoices![1]!.slice(0, 5)).toEqual(["TT/PI/26-27/0001", "PROFORMA INVOICE", "26-11-26", "Mohan", "BA-0001"]);
+    sheets.tabs["Invoice Settings"]!.find((r) => r[0] === "Allow final tax invoices")![1] = "YES";
+    const [inv] = await step("app.invoice.make", { ...base, draft: "no" });
+    const [inv2] = await step("app.invoice.make", { ...base, draft: "no", clientName: "Kiran" });
+    expect([inv!.number, inv2!.number]).toEqual(["TT/26-27/0001", "TT/26-27/0002"]);
+    expect(sheets.tabs.Invoices!.slice(1).map((r) => [r[0], r[12], r[13]])).toEqual([
+      ["TT/PI/26-27/0001", 43660, "Issued"],
+      ["TT/26-27/0001", 43660, "Issued"],
+      ["TT/26-27/0002", 43660, "Issued"],
+    ]);
+    expect(sent.at(-1)!.text).toBe("TAX INVOICE TT/26-27/0002 for Kiran: Rs. 43,660.00");
+  });
+
+  it("backs the spreadsheet up to a Drive folder as an Excel file and keeps only the newest few", async () => {
+    const { services, step } = setup();
+    const binned: string[] = [];
+    const uploads: string[] = [];
+    let stored = [
+      { id: "old3", name: "Leads backup 19-11-26.xlsx" },
+      { id: "old2", name: "Leads backup 12-11-26.xlsx" },
+      { id: "old1", name: "Leads backup 05-11-26.xlsx" },
+      { id: "other", name: "Leads backup notes.txt" },
+    ];
+    services.http = vi.fn(async (r: HttpRequest) => {
+      if (r.url.includes("fields=properties.title")) return { status: 200, headers: {}, body: { properties: { title: "Leads" } } };
+      if (r.url.includes("/export?format=xlsx")) return { status: 200, headers: {}, body: "UEsDBBQAAAAIAA==" };
+      if (r.url.includes("/drive/v3/files?") && r.method === "GET" && r.url.includes("folder")) return { status: 200, headers: {}, body: { files: [] } };
+      if (r.url.endsWith("/drive/v3/files?fields=id,name")) return { status: 200, headers: {}, body: { id: "F1", name: "Backups" } };
+      if (r.url.includes("/upload/drive/v3/files")) {
+        const name = /"name":"([^"]+)"/.exec(String(r.body))![1]!;
+        uploads.push(name);
+        stored = [{ id: "new", name }, ...stored];
+        return { status: 200, headers: {}, body: { id: "new", name, webViewLink: "https://drive.google.com/file/d/new/view" } };
+      }
+      if (r.url.includes("/drive/v3/files?") && r.method === "GET") return { status: 200, headers: {}, body: { files: stored } };
+      if (r.method === "PATCH") {
+        binned.push(/files\/([^?]+)/.exec(r.url)![1]!);
+        return { status: 200, headers: {}, body: {} };
+      }
+      throw new Error(`unexpected ${r.method} ${r.url}`);
+    });
+    const [out] = await step("app.sheets.backup", { folderPath: "BA Backups", keep: 2 });
+    expect(uploads).toEqual(["Leads backup 26-11-26.xlsx"]);
+    expect(binned).toEqual(["old2", "old1"]);
+    expect(out).toMatchObject({ name: "Leads backup 26-11-26.xlsx", bytes: 12, kept: 2, movedToBin: ["Leads backup 12-11-26.xlsx", "Leads backup 05-11-26.xlsx"] });
+  });
+
   it("reads a tab once per AI turn, and again after a change", async () => {
     const { sheets, services } = setup();
     const find = (id: string) => ({
